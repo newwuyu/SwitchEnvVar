@@ -1,0 +1,264 @@
+mod github;
+pub(super) mod install;
+mod package;
+
+use std::io;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cpui::{Ui, Waker};
+use semver::Version;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    IDispatch, IServiceProvider,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Shell::{
+    CSIDL_DESKTOP, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows,
+    SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+};
+use windows::core::{BSTR, Interface};
+
+#[cfg(not(feature = "update-test"))]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(feature = "update-test")]
+const VERSION: &str = match option_env!("SWITCHENV_UPDATE_TEST_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MANUAL_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+enum Status {
+    Current,
+    Available(Version),
+    Signed(Version),
+    NoCompatiblePackage,
+    Unavailable,
+    RateLimited(Duration),
+}
+
+pub(super) struct UpdateCheck {
+    request: SyncSender<()>,
+    results: Receiver<Status>,
+    checked: Option<Status>,
+    checking: bool,
+    browser_error: bool,
+    waker: Waker,
+    download: Option<Receiver<io::Result<(Version, package::Package)>>>,
+    result: Option<String>,
+}
+
+impl UpdateCheck {
+    pub(super) fn start(waker: Waker) -> Self {
+        let delay = Duration::from_secs(15 + u64::from(std::process::id() % 30));
+        Self::start_worker(waker, delay, github::check)
+    }
+
+    fn start_worker(
+        waker: Waker,
+        delay: Duration,
+        check: impl Fn() -> io::Result<Status> + Send + 'static,
+    ) -> Self {
+        let (request, requests) = mpsc::sync_channel(1);
+        let (completed, results) = mpsc::channel();
+        let notify = waker.clone();
+        let _ = thread::Builder::new()
+            .name("github-update-check".into())
+            .spawn(move || {
+                let mut next_automatic = Instant::now() + delay;
+                let mut next_request = Instant::now();
+                let mut cached = Status::Unavailable;
+                while let Ok(()) | Err(RecvTimeoutError::Timeout) =
+                    requests.recv_timeout(next_automatic.saturating_duration_since(Instant::now()))
+                {
+                    if Instant::now() >= next_request {
+                        cached = check().unwrap_or(Status::Unavailable);
+                        let now = Instant::now();
+                        let interval = match cached {
+                            Status::RateLimited(delay) => delay,
+                            Status::Unavailable => RETRY_INTERVAL,
+                            _ => CHECK_INTERVAL,
+                        };
+                        next_automatic = now + interval;
+                        next_request = now
+                            + if matches!(cached, Status::RateLimited(_)) {
+                                interval
+                            } else {
+                                MANUAL_COOLDOWN
+                            };
+                    }
+                    if completed.send(cached.clone()).is_err() {
+                        break;
+                    }
+                    notify.wake();
+                }
+            });
+        Self {
+            request,
+            results,
+            checked: None,
+            checking: false,
+            browser_error: false,
+            waker,
+            download: None,
+            result: std::env::current_exe()
+                .ok()
+                .and_then(|path| install::startup_report(&path)),
+        }
+    }
+
+    pub(super) fn receive(&mut self) {
+        if let Some(result) = self.results.try_iter().last() {
+            self.checked = Some(result);
+            self.checking = false;
+            self.browser_error = false;
+        }
+    }
+
+    pub(super) fn available(&self) -> bool {
+        matches!(self.checked, Some(Status::Available(_) | Status::Signed(_)))
+    }
+
+    pub(super) fn install_ready(&mut self, data: &Path) -> bool {
+        let Some(download) = &self.download else {
+            return false;
+        };
+        let ready = match download.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("下载线程已退出。")),
+        };
+        self.download = None;
+        let result = ready
+            .map_err(crate::domain::Error::from)
+            .and_then(|(version, package)| install::stage(&version, &package, data, false));
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.result = Some(format!("无法安装更新。{error}"));
+                false
+            }
+        }
+    }
+
+    fn start_download(&mut self, version: Version) {
+        let (send, receive) = mpsc::channel();
+        let waker = self.waker.clone();
+        self.result = None;
+        let started = thread::Builder::new()
+            .name("github-update-download".into())
+            .spawn(move || {
+                let result = package::Package::download(&version).map(|package| (version, package));
+                let _ = send.send(result);
+                waker.wake();
+            });
+        match started {
+            Ok(_) => self.download = Some(receive),
+            Err(error) => self.result = Some(format!("无法开始下载。{error}")),
+        }
+    }
+
+    pub(super) fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.text(format!("当前版本 v{VERSION}"));
+        ui.row().gap(8).items_center().children(|ui| {
+            let label = if self.checking {
+                "正在检查…"
+            } else {
+                "检查更新"
+            };
+            if ui.button(label).disabled(self.checking).clicked() {
+                match self.request.try_send(()) {
+                    Ok(()) | Err(TrySendError::Full(())) => self.checking = true,
+                    Err(TrySendError::Disconnected(())) => self.checked = Some(Status::Unavailable),
+                }
+            }
+            if let Some(Status::Available(version) | Status::Signed(version)) = &self.checked
+                && ui.button("打开 GitHub 发布页").clicked()
+            {
+                self.browser_error = open_release(version).is_err();
+            }
+        });
+        match &self.checked {
+            Some(Status::Current) => {
+                ui.text("没有更高的正式版本。");
+            }
+            Some(Status::Available(version) | Status::Signed(version)) => {
+                ui.text(format!("发现新版本 v{version}。"));
+            }
+            Some(Status::NoCompatiblePackage) => {
+                ui.text("最新正式版暂未提供 Windows x64 便携包。");
+            }
+            Some(Status::Unavailable) => {
+                ui.text("暂时无法检查更新，请稍后重试。");
+            }
+            Some(Status::RateLimited(_)) => {
+                ui.text("GitHub 限制了请求频率，稍后会自动重试。");
+            }
+            None => {}
+        }
+        if let Some(Status::Signed(version)) = &self.checked {
+            ui.text("安装更新后将重启 SwitchEnvVar。");
+            let label = if self.download.is_some() {
+                "正在下载并验证…"
+            } else {
+                "下载并安装"
+            };
+            if ui.button(label).disabled(self.download.is_some()).clicked() {
+                self.start_download(version.clone());
+            }
+        }
+        if let Some(message) = &self.result {
+            ui.text(message);
+        }
+        if self.browser_error
+            && let Some(Status::Available(version) | Status::Signed(version)) = &self.checked
+        {
+            ui.text(format!("无法打开浏览器，请访问 {}", release_url(version)));
+        }
+    }
+}
+
+fn release_url(version: &Version) -> String {
+    format!("https://github.com/newwuyu/SwitchEnvVar/releases/tag/v{version}")
+}
+
+fn open_release(version: &Version) -> windows::core::Result<()> {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+    let result = (|| unsafe {
+        // Ask the desktop shell to open the link with the interactive user's permissions.
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
+        let empty = VARIANT::default();
+        let location = VARIANT::from(CSIDL_DESKTOP as i32);
+        let mut hwnd = 0;
+        let desktop =
+            windows.FindWindowSW(&location, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+        let services: IServiceProvider = desktop.cast()?;
+        let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
+        let folder_dispatch: IDispatch = browser
+            .QueryActiveShellView()?
+            .GetItemObject(SVGIO_BACKGROUND)?;
+        let folder: IShellFolderViewDual = folder_dispatch.cast()?;
+        let shell: IShellDispatch2 = folder.Application()?.cast()?;
+        shell.ShellExecute(
+            &BSTR::from(release_url(version)),
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+        )
+    })();
+    unsafe { CoUninitialize() };
+    result
+}
+
+#[cfg(test)]
+pub(super) fn mock_available_check(waker: Waker) -> UpdateCheck {
+    UpdateCheck::start_worker(waker, CHECK_INTERVAL, || {
+        Ok(Status::Signed(Version::new(1, 2, 3)))
+    })
+}

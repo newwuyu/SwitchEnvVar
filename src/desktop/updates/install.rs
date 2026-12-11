@@ -1,0 +1,457 @@
+mod permissions;
+
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+
+use super::package::{MANIFEST, PAYLOAD, Package, SIGNATURE};
+use crate::domain::Result;
+use crate::store::{read_json, write_json};
+
+const APPLICATION: &str = "SwitchEnv.exe";
+const DIRECTORY: &str = ".switchenv-update";
+const RUNNER: &str = "runner.exe";
+const JOURNAL: &str = "transaction.json";
+const BACKUP: &str = "previous.exe";
+const REPORT: &str = "result.txt";
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    previous_sha256: String,
+    next_sha256: String,
+}
+
+struct Layout {
+    executable: PathBuf,
+    scratch: PathBuf,
+}
+
+impl Layout {
+    fn for_application(executable: &Path) -> io::Result<Self> {
+        let folder = executable.parent().ok_or_else(unsupported_path)?;
+        if !executable
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(APPLICATION))
+        {
+            return Err(unsupported_path());
+        }
+        Ok(Self {
+            executable: executable.to_owned(),
+            scratch: folder.join(DIRECTORY),
+        })
+    }
+
+    fn for_runner(executable: &Path) -> io::Result<Self> {
+        let directory = executable.parent().ok_or_else(unsupported_path)?;
+        let folder = directory.parent().ok_or_else(unsupported_path)?;
+        let layout = Self::for_application(&folder.join(APPLICATION))?;
+        if executable != layout.scratch.join(RUNNER) {
+            return Err(unsupported_path());
+        }
+        Ok(layout)
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(self.scratch.join("lock"))
+    }
+
+    fn trusted(&self, fixture: bool) -> io::Result<()> {
+        if fixture && cfg!(feature = "update-test") && !crate::desktop::native::is_elevated() {
+            return Ok(());
+        }
+        permissions::check(&self.executable, &self.scratch)
+    }
+}
+
+fn unsupported_path() -> io::Error {
+    io::Error::other("找不到可覆盖更新的 SwitchEnv.exe 安装目录。")
+}
+
+pub(super) fn stage(
+    version: &Version,
+    package: &Package,
+    data: &Path,
+    fixture: bool,
+) -> Result<()> {
+    package.verify(version)?;
+    check_data(data)?;
+    let layout = Layout::for_application(&std::env::current_exe()?)?;
+    layout.trusted(fixture)?;
+    fs::create_dir_all(&layout.scratch)?;
+    layout.trusted(fixture)?;
+    let _lock = layout.lock()?;
+    if layout.scratch.join(JOURNAL).try_exists()? {
+        return Err(io::Error::other("上次更新仍需恢复。请先重新打开 SwitchEnvVar。").into());
+    }
+    for (file, bytes) in [
+        (MANIFEST, &package.manifest),
+        (SIGNATURE, &package.signature),
+        (PAYLOAD, &package.executable),
+    ] {
+        flush(&layout.scratch.join(file), bytes)?;
+    }
+    let runner = layout.scratch.join(RUNNER);
+    fs::copy(&layout.executable, &runner)?;
+    layout.trusted(fixture)?;
+    Command::new(runner)
+        .arg("--update-internal-apply")
+        .arg(std::process::id().to_string())
+        .arg(data)
+        .arg(version.to_string())
+        .arg(if fixture { "fixture" } else { "live" })
+        .spawn()?;
+    Ok(())
+}
+
+pub(in crate::desktop) fn check_interrupted(
+    executable: &Path,
+    data: &Path,
+    fixture: bool,
+) -> Result<bool> {
+    let Ok(layout) = Layout::for_application(executable) else {
+        return Ok(false);
+    };
+    if !layout.scratch.try_exists()? {
+        return Ok(false);
+    }
+    layout.trusted(fixture)?;
+    let _lock = match layout.lock() {
+        Ok(lock) => lock,
+        Err(error) if error.raw_os_error() == Some(32) => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    if !layout.scratch.join(JOURNAL).try_exists()? {
+        return Ok(false);
+    }
+    let journal: Journal = read_json(&layout.scratch.join(JOURNAL))?
+        .ok_or_else(|| io::Error::other("更新恢复记录已丢失。"))?;
+    let runner = layout.scratch.join(RUNNER);
+    if hash(&runner)? != journal.previous_sha256 {
+        return Err(io::Error::other("更新恢复程序与上次安装的程序不匹配。").into());
+    }
+    Command::new(runner)
+        .arg("--update-internal-recover")
+        .arg(std::process::id().to_string())
+        .arg(data)
+        .arg(if fixture { "fixture" } else { "live" })
+        .spawn()?;
+    Ok(true)
+}
+
+pub(in crate::desktop) fn startup_report(executable: &Path) -> Option<String> {
+    let layout = Layout::for_application(executable).ok()?;
+    if !layout.scratch.is_dir() {
+        return None;
+    }
+    layout.trusted(false).ok()?;
+    let mut report = String::new();
+    File::open(layout.scratch.join(REPORT))
+        .ok()?
+        .take(4097)
+        .read_to_string(&mut report)
+        .ok()?;
+    (report.len() <= 4096).then_some(report)
+}
+
+pub(in crate::desktop) fn wait_for_completion(executable: &Path, fixture: bool) -> io::Result<()> {
+    let layout = Layout::for_application(executable)?;
+    layout.trusted(fixture)?;
+    wait_for_lock(&layout)?;
+    Ok(())
+}
+
+pub(in crate::desktop) fn dispatch() -> Option<Result<()>> {
+    let mut arguments = std::env::args_os().skip(1);
+    let flag = arguments.next()?;
+    if flag != "--update-internal-apply" && flag != "--update-internal-recover" {
+        #[cfg(feature = "update-test")]
+        if flag == "--update-fixture-install" {
+            return Some(fixture_install(arguments));
+        }
+        return None;
+    }
+    Some((|| {
+        let pid = next_text(&mut arguments)?
+            .parse::<u32>()
+            .map_err(io::Error::other)?;
+        let data = PathBuf::from(arguments.next().ok_or_else(unsupported_path)?);
+        let version = if flag == "--update-internal-apply" {
+            Some(Version::parse(&next_text(&mut arguments)?).map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let fixture = match next_text(&mut arguments)?.as_str() {
+            "live" if crate::desktop::native::is_elevated() => false,
+            "fixture"
+                if cfg!(feature = "update-test") && !crate::desktop::native::is_elevated() =>
+            {
+                true
+            }
+            _ => return Err(io::Error::other("更新助手的 Windows 权限不匹配。").into()),
+        };
+        if arguments.next().is_some() || !data.is_absolute() {
+            return Err(unsupported_path().into());
+        }
+        let layout = Layout::for_runner(&std::env::current_exe()?)?;
+        layout.trusted(fixture)?;
+        run_helper(layout, pid, &data, version.as_ref(), fixture)
+    })())
+}
+
+#[cfg(feature = "update-test")]
+fn fixture_install(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    if crate::desktop::native::is_elevated() {
+        return Err(io::Error::other("更新测试只能使用普通用户令牌。").into());
+    }
+    let version = Version::parse(&next_text(&mut arguments)?).map_err(io::Error::other)?;
+    let source = std::path::absolute(arguments.next().ok_or_else(unsupported_path)?)?;
+    let data = std::path::absolute(arguments.next().ok_or_else(unsupported_path)?)?;
+    stage(&version, &Package::read(&source)?, &data, true)
+}
+
+fn next_text(arguments: &mut impl Iterator<Item = std::ffi::OsString>) -> io::Result<String> {
+    arguments
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .ok_or_else(unsupported_path)
+}
+
+fn run_helper(
+    layout: Layout,
+    parent_pid: u32,
+    data: &Path,
+    version: Option<&Version>,
+    fixture: bool,
+) -> Result<()> {
+    let lock = wait_for_lock(&layout)?;
+    wait_for_exit(parent_pid)?;
+    let journal = layout.scratch.join(JOURNAL);
+    let outcome = match version {
+        Some(version) => replace_and_probe(&layout, data, version, fixture).and_then(|()| {
+            app_command(&layout, data, fixture)?
+                .arg("--update-resume")
+                .spawn()?;
+            Ok(())
+        }),
+        None => Err(io::Error::other("上一轮更新未完成。").into()),
+    };
+    let failed = outcome.is_err();
+    let message = match outcome {
+        Ok(()) => format!("已更新到 v{}。", version.expect("installed version")),
+        Err(error) => {
+            let recovered = if let Some(transaction) = read_json(&journal)? {
+                restore(&layout, &transaction).map(|()| "已恢复上一版")
+            } else {
+                Ok("已保留原程序")
+            };
+            match recovered {
+                Ok(description) => format!("更新失败，{description}。{error}"),
+                Err(restore_error) => {
+                    flush(
+                        &layout.scratch.join(REPORT),
+                        format!("更新失败，无法自动恢复。{error} {restore_error}").as_bytes(),
+                    )?;
+                    return Err(restore_error.into());
+                }
+            }
+        }
+    };
+    match fs::remove_file(&journal) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    flush(&layout.scratch.join(REPORT), message.as_bytes())?;
+    drop(lock);
+    if failed {
+        app_command(&layout, data, fixture)?.spawn()?;
+        return Err(io::Error::other(message).into());
+    }
+    Ok(())
+}
+
+fn replace_and_probe(layout: &Layout, data: &Path, version: &Version, fixture: bool) -> Result<()> {
+    check_data(data)?;
+    let package = Package::read(&layout.scratch)?;
+    package.verify(version)?;
+    let backup = layout.scratch.join(BACKUP);
+    fs::copy(&layout.executable, &backup)?;
+    OpenOptions::new().write(true).open(&backup)?.sync_all()?;
+    let transaction = Journal {
+        previous_sha256: hash(&backup)?,
+        next_sha256: hex::encode(Sha256::digest(&package.executable)),
+    };
+    write_json(&layout.scratch.join(JOURNAL), &transaction)?;
+    let payload = layout.scratch.join(PAYLOAD);
+    // The directory was checked before staging and again in the helper. Write the bytes
+    // the helper just verified before handing the file to ReplaceFileW.
+    flush(&payload, &package.executable)?;
+    replace(&layout.executable, &payload)?;
+    let mut child = app_command(layout, data, fixture)?
+        .arg("--update-probe")
+        .spawn()?;
+    let status = wait_for_probe(&mut child)?;
+    if !status.success() {
+        return Err(io::Error::other(format!("新版启动检查退出（{}）。", status)).into());
+    }
+    Ok(())
+}
+
+fn check_data(data: &Path) -> io::Result<()> {
+    if data.join("pending.json").try_exists()? {
+        return Err(io::Error::other(
+            "请先处理未完成的环境变量事务，再安装更新。",
+        ));
+    }
+    if !data.join("state.json").is_file() {
+        return Err(io::Error::other("找不到当前安装的配置数据。"));
+    }
+    Ok(())
+}
+
+fn app_command(layout: &Layout, data: &Path, fixture: bool) -> io::Result<Command> {
+    let mut command = Command::new(&layout.executable);
+    command.current_dir(layout.executable.parent().ok_or_else(unsupported_path)?);
+    command
+        .arg("--data-dir")
+        .arg(data)
+        .arg("--expected-user-sid")
+        .arg(crate::desktop::native::windows_sid()?);
+    if fixture {
+        command.arg("--update-fixture").arg("--startup");
+    }
+    Ok(command)
+}
+
+fn restore(layout: &Layout, journal: &Journal) -> io::Result<()> {
+    if layout.executable.try_exists()? {
+        let running = hash(&layout.executable)?;
+        if running == journal.previous_sha256 {
+            return Ok(());
+        }
+        if running != journal.next_sha256 {
+            return Err(io::Error::other(
+                "安装目录中的程序已发生其他变更，已保留旧版备份。",
+            ));
+        }
+    }
+    let backup = layout.scratch.join(BACKUP);
+    if hash(&backup)? != journal.previous_sha256 {
+        return Err(io::Error::other("旧版备份的校验失败。"));
+    }
+    let restore = layout.scratch.join("restore.exe");
+    fs::copy(backup, &restore)?;
+    OpenOptions::new().write(true).open(&restore)?.sync_all()?;
+    replace(&layout.executable, &restore)
+}
+
+fn replace(destination: &Path, replacement: &Path) -> io::Result<()> {
+    let exists = destination.try_exists()?;
+    let destination = wide(destination.as_os_str());
+    let replacement = wide(replacement.as_os_str());
+    let success = unsafe {
+        if exists {
+            ReplaceFileW(
+                destination.as_ptr(),
+                replacement.as_ptr(),
+                null(),
+                0,
+                null_mut(),
+                null_mut(),
+            )
+        } else {
+            MoveFileExW(
+                replacement.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        }
+    };
+    if success == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain([0]).collect()
+}
+
+fn hash(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest)?;
+    Ok(hex::encode(digest.finalize()))
+}
+
+fn flush(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+fn wait_for_lock(layout: &Layout) -> io::Result<File> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match layout.lock() {
+            Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn wait_for_exit(pid: u32) -> io::Result<()> {
+    let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let result = unsafe { WaitForSingleObject(process, TIMEOUT.as_millis() as u32) };
+    unsafe { CloseHandle(process) };
+    if result == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("旧版退出超时，更新已取消。"))
+    }
+}
+
+fn wait_for_probe(child: &mut Child) -> io::Result<ExitStatus> {
+    let result = unsafe { WaitForSingleObject(child.as_raw_handle(), TIMEOUT.as_millis() as u32) };
+    if result == WAIT_OBJECT_0 {
+        child.wait()
+    } else {
+        child.kill()?;
+        child.wait()?;
+        Err(io::Error::other("新版启动检查超时。"))
+    }
+}
