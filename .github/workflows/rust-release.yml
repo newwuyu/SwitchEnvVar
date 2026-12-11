@@ -33,7 +33,7 @@ jobs:
           if-no-files-found: error
 
   draft:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.ref_type == 'tag'
     needs: package
     runs-on: ubuntu-24.04
     permissions:
@@ -71,6 +71,10 @@ jobs:
           fi
           prefix=dist/SwitchEnvVar-update-windows-x64
           unzip -p "dist/SwitchEnvVar-${TAG#v}-windows-x64-portable.zip" SwitchEnv.exe > "$prefix.exe"
+          if ! LC_ALL=C grep -aFq -- "$PUBLIC_KEY" "$prefix.exe"; then
+            echo "The portable executable does not contain the release public key."
+            exit 1
+          fi
           hash=$(sha256sum "$prefix.exe" | cut -d ' ' -f 1)
           size=$(stat -c %s "$prefix.exe")
           printf '{"schema":1,"target":"windows-x64","version":"%s","size":%s,"sha256":"%s"}\n' \

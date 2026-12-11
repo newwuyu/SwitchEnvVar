@@ -45,7 +45,7 @@ pub(super) fn check(executable: &Path, scratch: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let trusted_installer = LocalMemory(trusted_installer);
-    let install = executable.parent().ok_or_else(unsafe_directory)?;
+    let install = executable.parent().ok_or_else(|| unsafe_path(executable))?;
     for ancestor in install.ancestors().filter(|part| part.has_root()) {
         check_acl(
             ancestor,
@@ -65,10 +65,13 @@ pub(super) fn check(executable: &Path, scratch: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn unsafe_directory() -> io::Error {
+fn unsafe_path(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "安装目录允许普通用户修改，或包含重解析点。请将程序安装到仅管理员可修改的目录。",
+        format!(
+            "自动更新要求程序及其安装路径由管理员控制。请检查 {} 的权限、所有者和重解析点。",
+            path.display()
+        ),
     )
 }
 
@@ -84,7 +87,7 @@ fn trusted(sid: PSID, installer: PSID) -> bool {
 fn check_acl(path: &Path, write_mask: u32, installer: PSID) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(unsafe_directory());
+        return Err(unsafe_path(path));
     }
     let mut owner = null_mut();
     let mut dacl = null_mut();
@@ -106,7 +109,7 @@ fn check_acl(path: &Path, write_mask: u32, installer: PSID) -> io::Result<()> {
     }
     let _descriptor = LocalMemory(descriptor);
     if dacl.is_null() || !trusted(owner, installer) {
-        return Err(unsafe_directory());
+        return Err(unsafe_path(path));
     }
     for index in 0..u32::from(unsafe { (*dacl).AceCount }) {
         let mut raw = null_mut();
@@ -124,10 +127,10 @@ fn check_acl(path: &Path, write_mask: u32, installer: PSID) -> io::Result<()> {
                 if ace.Mask & write_mask != 0
                     && !trusted((&raw const ace.SidStart).cast_mut().cast(), installer)
                 {
-                    return Err(unsafe_directory());
+                    return Err(unsafe_path(path));
                 }
             }
-            4 | 5 | 9 | 11 => return Err(unsafe_directory()),
+            4 | 5 | 9 | 11 => return Err(unsafe_path(path)),
             _ => {}
         }
     }
