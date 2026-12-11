@@ -1,0 +1,101 @@
+name: Windows x64 Rust release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      SWITCHENV_UPDATE_PUBLIC_KEY: ${{ vars.SWITCHENV_UPDATE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test Windows x64
+        run: cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --all-targets
+      - name: Build portable package
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
+          ./package-rust-release.ps1 -Tag $tag
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x64-portable
+          path: dist/SwitchEnvVar-*-windows-x64-portable.zip
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-x64-portable
+          path: dist
+      - name: Sign stable update files
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          TAG: ${{ github.ref_name }}
+          PUBLIC_KEY: ${{ vars.SWITCHENV_UPDATE_PUBLIC_KEY }}
+          SIGNING_KEY: ${{ secrets.SWITCHENV_UPDATE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Only stable semantic versions can be signed for in-app updates."
+            exit 1
+          fi
+          if [[ ! "$PUBLIC_KEY" =~ ^[a-f0-9]{64}$ || -z "$SIGNING_KEY" ]]; then
+            echo "Configure the Ed25519 public key and signing secret together."
+            exit 1
+          fi
+          umask 077
+          key_file=$(mktemp)
+          trap 'rm -f -- "$key_file"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key_file"
+          unset SIGNING_KEY
+          derived=$(openssl pkey -in "$key_file" -pubout -outform DER | od -An -v -tx1 | tr -d ' \n')
+          if [[ "$derived" != "302a300506032b6570032100$PUBLIC_KEY" ]]; then
+            echo "The signing key does not match the public key embedded in the release."
+            exit 1
+          fi
+          prefix=dist/SwitchEnvVar-update-windows-x64
+          unzip -p "dist/SwitchEnvVar-${TAG#v}-windows-x64-portable.zip" SwitchEnv.exe > "$prefix.exe"
+          hash=$(sha256sum "$prefix.exe" | cut -d ' ' -f 1)
+          size=$(stat -c %s "$prefix.exe")
+          printf '{"schema":1,"target":"windows-x64","version":"%s","size":%s,"sha256":"%s"}\n' \
+            "${TAG#v}" "$size" "$hash" > "$prefix.json"
+          openssl pkeyutl -sign -rawin -inkey "$key_file" -in "$prefix.json" -out "$prefix.sig"
+      - name: Create release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          packages=(dist/SwitchEnvVar-*-windows-x64-portable.zip)
+          if [[ ${#packages[@]} -ne 1 || "${packages[0]}" != "dist/SwitchEnvVar-${TAG#v}-windows-x64-portable.zip" ]]; then
+            echo "The portable package does not match the release tag."
+            exit 1
+          fi
+          sha256sum "${packages[0]}" > release-checksum.txt
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          signed=(dist/SwitchEnvVar-update-windows-x64.*)
+          if [[ ${#signed[@]} -ne 0 && ${#signed[@]} -ne 3 ]]; then
+            echo "The signed update requires an executable, manifest and signature."
+            exit 1
+          fi
+          gh release create "$TAG" "${packages[0]}" "${signed[@]}" --verify-tag --draft "${flags[@]}" \
+            --title "SwitchEnvVar ${TAG#v}" --notes-file release-checksum.txt

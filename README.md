@@ -1,6 +1,6 @@
 # SwitchEnvVar · Windows 环境变量管理与切换
 
-SwitchEnvVar 是一个使用 C# 和 WPF 编写的 Windows 环境变量管理器。把开发工具链、代理和项目变量分别保存为配置组，需要时可以同时启用多个组。
+SwitchEnvVar 是一个使用 Rust 和 CPUI 编写的 Windows 环境变量管理器。把开发工具链、代理和项目变量分别保存为配置组，需要时可以同时启用多个组。
 
 SwitchEnvVar manages and switches Windows environment variables with composable profiles, a PATH editor, and change previews.
 
@@ -13,25 +13,26 @@ SwitchEnvVar manages and switches Windows environment variables with composable 
 - 逐项编辑 `PATH`，预览修改，查看操作记录，恢复上次状态。
 - 给变量添加描述，按描述或配置组来源查找变量。
 - 从托盘打开窗口，或再次运行程序唤回已有窗口。可选登录自启。
+- 在「使用帮助」里检查更新并安装签名的 Windows x64 正式版。新版启动失败时恢复上一版。
 
 ## 快速体验
 
-从 [GitHub Releases](https://github.com/newwuyu/SwitchEnvVar/releases) 下载便携包。需要 Windows 10 或 11 和 .NET Framework 4.8 或更新版本。解压后，双击「演示模式.cmd」可用模拟变量体验界面。打开 `SwitchEnv.exe` 会请求当前账号的管理员权限。
+从 [GitHub Releases](https://github.com/newwuyu/SwitchEnvVar/releases) 下载 Windows 10 或 11 x64 便携包。打开 `SwitchEnv.exe` 会请求当前账号的管理员权限。用 `SwitchEnv.exe --demo` 可体验模拟环境。
 
 从 SwitchEnv 升级时，退出旧版，然后覆盖原目录中的程序文件并保留 `data`。新版沿用 `SwitchEnv.exe` 和原有登录任务，可继续使用已有数据和开机自启设置。
 
-登录自启以管理员权限运行。启用前，请把程序放在仅受信任的管理员可修改的目录。设置步骤见[使用说明](使用说明.md)。
+登录自启以管理员权限运行。使用登录自启或一键更新时，请将程序放在仅管理员可修改的目录，例如系统盘的 `Program Files`。设置步骤见[使用说明](使用说明.md)。
 
 ## 从源码构建
 
-在 Windows PowerShell 中进入仓库目录，运行以下命令。
+安装 Rust 稳定版工具链和 Visual Studio Build Tools 的 C++ 工作负载后，在 Windows PowerShell 中进入仓库目录，运行以下命令。
 
 ```powershell
-.\build.ps1
-.\build\SwitchEnv.exe --demo
+cargo build --locked --features windows-integration --target x86_64-pc-windows-msvc --bin SwitchEnv
+.\target\x86_64-pc-windows-msvc\debug\SwitchEnv.exe --demo
 ```
 
-产物位于 `build\`。构建使用 Windows 自带的 .NET Framework C# 编译器。使用 `test.ps1` 运行自动测试。详细信息见[开发指南](docs/development.md)和[验证记录](docs/verification.md)。
+运行 `cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --all-targets` 验证 Rust 版。使用 `./package-rust-release.ps1` 生成便携包，输出位于 `dist\`。详情见 [Rust 迁移与发布说明](docs/cpui-rust-migration.md)。
 
 ## 参与开发
 

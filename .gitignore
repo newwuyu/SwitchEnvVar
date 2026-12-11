@@ -8,10 +8,12 @@ switchenv-profiles*.json
 *.log
 
 # Compiler output and release archives
+/target/
 build/
 dist/
 test-results/
 bin/
+!/src/bin/
 obj/
 *.exe
 *.dll
