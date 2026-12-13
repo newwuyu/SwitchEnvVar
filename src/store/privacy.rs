@@ -192,7 +192,11 @@ unsafe fn acl_bytes(acl: &ACL) -> &[u8] {
 mod tests {
     use super::*;
     use crate::{domain::State, engine::Store, store::FileStore};
-    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSidToSidW,
+    };
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER, EqualSid, GetAce};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_READ};
 
     fn permissions(path: &Path) -> String {
         let file = fs::File::open(path).unwrap();
@@ -230,6 +234,64 @@ mod tests {
         }
     }
 
+    fn assert_private_access(path: &Path, current_sid: &str) {
+        let file = fs::File::open(path).unwrap();
+        let mut acl = null_mut();
+        let mut descriptor = null_mut();
+        // SDDL may abbreviate the runner account. Check the binary SIDs and
+        // the access mask of each ACE independently of its textual alias.
+        unsafe {
+            assert_eq!(
+                GetSecurityInfo(
+                    file.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut acl,
+                    null_mut(),
+                    &mut descriptor,
+                ),
+                0
+            );
+            let descriptor = Descriptor(descriptor);
+            let mut control = 0;
+            let mut revision = 0;
+            assert_ne!(
+                GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision),
+                0
+            );
+            assert_ne!(control & SE_DACL_PROTECTED, 0);
+            assert!(!acl.is_null());
+            assert_eq!((*acl).AceCount, 3);
+            for (sid, rights) in [
+                ("S-1-5-18", FILE_ALL_ACCESS),
+                ("S-1-5-32-544", FILE_ALL_ACCESS),
+                (current_sid, FILE_GENERIC_READ),
+            ] {
+                let wide: Vec<u16> = sid.encode_utf16().chain([0]).collect();
+                let mut expected = null_mut();
+                assert_ne!(ConvertStringSidToSidW(wide.as_ptr(), &mut expected), 0);
+                let expected = Descriptor(expected);
+                let mut matches = 0;
+                for index in 0..u32::from((*acl).AceCount) {
+                    let mut raw = null_mut();
+                    assert_ne!(GetAce(acl, index, &mut raw), 0);
+                    let header = &*raw.cast::<ACE_HEADER>();
+                    assert_eq!(header.AceType, 0, "expected an access-allowed ACE");
+                    assert_eq!(header.AceFlags, 0, "expected direct file permissions");
+                    let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+                    if EqualSid(expected.0, (&raw const ace.SidStart).cast_mut().cast()) != 0
+                        && ace.Mask == rights
+                    {
+                        matches += 1;
+                    }
+                }
+                assert_eq!(matches, 1, "missing or duplicate private-file permission");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires a Windows filesystem that permits changing file ACLs"]
     fn safety_private_files_limit_existing_and_new_data_without_changing_unrelated_files() {
@@ -250,17 +312,7 @@ mod tests {
         assert_eq!(store.load().unwrap(), state);
         assert_eq!(permissions(&unrelated), original);
         for file in [&backup, &path] {
-            let actual = permissions(file);
-            assert!(
-                actual.starts_with("D:P") && actual.contains(&sid),
-                "protected={} current_user={} entries={} location={:?}",
-                actual.starts_with("D:P"),
-                actual.contains(&sid),
-                actual.matches("(A;").count(),
-                file.file_name()
-            );
-            assert!(actual.contains(";;;SY)") && actual.contains(";;;BA)"));
-            assert_eq!(actual.matches("(A;").count(), 3);
+            assert_private_access(file, &sid);
             // Let a standard-user test runner clean up its own fixture.
             let cleanup = PrivateFiles {
                 sddl: format!("D:P(A;;FA;;;{sid})")
