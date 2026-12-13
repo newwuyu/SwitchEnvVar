@@ -31,6 +31,7 @@ struct Desktop {
     waker: Option<Waker>,
     acknowledge_show: bool,
     hide_on_close: bool,
+    quit_when_idle: bool,
     startup_error: Option<String>,
     workspace: Workspace,
     #[cfg(feature = "windows-integration")]
@@ -48,6 +49,7 @@ impl Desktop {
             waker: None,
             acknowledge_show: false,
             hide_on_close: false,
+            quit_when_idle: false,
             startup_error: None,
             workspace,
             #[cfg(feature = "windows-integration")]
@@ -114,9 +116,22 @@ impl App for Desktop {
             app.quit();
             return;
         }
+        #[cfg(feature = "windows-integration")]
+        if let Some(marker) = self.workspace.ready_marker.take()
+            && (!self.tray.as_ref().is_some_and(Tray::has_icon)
+                || std::fs::write(marker, std::process::id().to_string()).is_err())
+        {
+            app.quit();
+            return;
+        }
 
         if std::mem::take(&mut self.hide_on_close) {
             app.hide_window(Window::MAIN);
+        }
+        self.workspace.poll_commit();
+        if self.quit_when_idle && !self.workspace.busy() {
+            app.quit();
+            return;
         }
         #[cfg(feature = "windows-integration")]
         if self.workspace.receive_update_result() {
@@ -147,6 +162,10 @@ impl App for Desktop {
                     }
                 }
                 Command::Quit => {
+                    if self.workspace.busy() {
+                        self.quit_when_idle = true;
+                        return;
+                    }
                     app.quit();
                     return;
                 }

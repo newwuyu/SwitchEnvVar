@@ -36,6 +36,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 struct Journal {
     previous_sha256: String,
     next_sha256: String,
+    #[serde(default)]
+    handoff: Option<uuid::Uuid>,
 }
 
 struct Layout {
@@ -90,6 +92,16 @@ fn unsupported_path() -> io::Error {
     io::Error::other("找不到可覆盖更新的 SwitchEnv.exe 安装目录。")
 }
 
+pub(super) fn preflight(data: &Path) -> io::Result<()> {
+    let layout = Layout::for_application(&std::env::current_exe()?)?;
+    layout.trusted(false)?;
+    check_data(data)?;
+    if layout.scratch.join(JOURNAL).try_exists()? {
+        return Err(io::Error::other("上次更新仍需恢复，请重新启动程序。"));
+    }
+    Ok(())
+}
+
 pub(super) fn stage(
     version: &Version,
     package: &Package,
@@ -134,7 +146,18 @@ pub(in crate::desktop) fn check_interrupted(
     let Ok(layout) = Layout::for_application(executable) else {
         return Ok(false);
     };
-    if !layout.scratch.try_exists()? {
+    if !layout.scratch.join(JOURNAL).try_exists()? {
+        // An inactive update directory may have been copied together with a
+        // portable installation. Only an active helper needs to delay startup.
+        if layout.scratch.join("lock").try_exists()? {
+            let lock = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(layout.scratch.join("lock"));
+            if matches!(lock, Err(ref error) if error.raw_os_error() == Some(32)) {
+                return Ok(true);
+            }
+        }
         return Ok(false);
     }
     layout.trusted(fixture)?;
@@ -163,7 +186,7 @@ pub(in crate::desktop) fn check_interrupted(
 
 pub(in crate::desktop) fn startup_report(executable: &Path) -> Option<String> {
     let layout = Layout::for_application(executable).ok()?;
-    if !layout.scratch.is_dir() {
+    if !layout.scratch.is_dir() || layout.scratch.join(JOURNAL).exists() {
         return None;
     }
     layout.trusted(false).ok()?;
@@ -174,6 +197,25 @@ pub(in crate::desktop) fn startup_report(executable: &Path) -> Option<String> {
         .read_to_string(&mut report)
         .ok()?;
     (report.len() <= 4096).then_some(report)
+}
+
+pub(in crate::desktop) fn ready_marker(
+    executable: &Path,
+    handoff: uuid::Uuid,
+    fixture: bool,
+) -> io::Result<PathBuf> {
+    let layout = Layout::for_application(executable)?;
+    layout.trusted(fixture)?;
+    let journal: Journal = read_json(&layout.scratch.join(JOURNAL))
+        .map_err(io::Error::other)?
+        .ok_or_else(unsupported_path)?;
+    if journal.handoff != Some(handoff)
+        || hash(executable)? != journal.next_sha256
+        || !matches!(layout.lock(), Err(error) if error.raw_os_error() == Some(32))
+    {
+        return Err(io::Error::other("无法验证正在进行的更新。"));
+    }
+    Ok(layout.scratch.join(format!("ready-{handoff}")))
 }
 
 pub(in crate::desktop) fn wait_for_completion(executable: &Path, fixture: bool) -> io::Result<()> {
@@ -250,12 +292,7 @@ fn run_helper(
     wait_for_exit(parent_pid)?;
     let journal = layout.scratch.join(JOURNAL);
     let outcome = match version {
-        Some(version) => replace_and_probe(&layout, data, version, fixture).and_then(|()| {
-            app_command(&layout, data, fixture)?
-                .arg("--update-resume")
-                .spawn()?;
-            Ok(())
-        }),
+        Some(version) => replace_and_probe(&layout, data, version, fixture),
         None => Err(io::Error::other("上一轮更新未完成。").into()),
     };
     let failed = outcome.is_err();
@@ -300,9 +337,11 @@ fn replace_and_probe(layout: &Layout, data: &Path, version: &Version, fixture: b
     let backup = layout.scratch.join(BACKUP);
     fs::copy(&layout.executable, &backup)?;
     OpenOptions::new().write(true).open(&backup)?.sync_all()?;
+    let handoff = uuid::Uuid::new_v4();
     let transaction = Journal {
         previous_sha256: hash(&backup)?,
         next_sha256: hex::encode(Sha256::digest(&package.executable)),
+        handoff: Some(handoff),
     };
     write_json(&layout.scratch.join(JOURNAL), &transaction)?;
     let payload = layout.scratch.join(PAYLOAD);
@@ -317,7 +356,43 @@ fn replace_and_probe(layout: &Layout, data: &Path, version: &Version, fixture: b
     if !status.success() {
         return Err(io::Error::other(format!("新版启动检查退出（{}）。", status)).into());
     }
+    let marker = layout.scratch.join(format!("ready-{handoff}"));
+    let mut running = app_command(layout, data, fixture)?
+        .arg("--update-handoff")
+        .arg(handoff.to_string())
+        .spawn()?;
+    let ready = wait_for_ready(&mut running, &marker);
+    let _ = fs::remove_file(&marker);
+    if let Err(error) = ready {
+        if running.try_wait()?.is_none() {
+            running.kill()?;
+            running.wait()?;
+        }
+        return Err(error.into());
+    }
     Ok(())
+}
+
+fn wait_for_ready(child: &mut Child, marker: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    let expected = child.id().to_string();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "新版未完成启动就已退出（{status}）。"
+            )));
+        }
+        match fs::read_to_string(marker) {
+            Ok(value) if value == expected => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("新版未在规定时间内完成启动。"));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
 }
 
 fn check_data(data: &Path) -> io::Result<()> {

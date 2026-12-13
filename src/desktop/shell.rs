@@ -146,7 +146,7 @@ impl Instance {
     }
 
     #[cfg(feature = "windows-integration")]
-    pub fn live(root: &std::path::Path, sid: &str, wait: bool) -> io::Result<Self> {
+    fn live_key(root: &std::path::Path, sid: &str) -> String {
         use sha2::{Digest, Sha256};
         let mut identity = crate::domain::invariant_uppercase(&root.to_string_lossy());
         identity.push_str(sid);
@@ -155,7 +155,25 @@ impl Instance {
             .iter()
             .map(|byte| format!("{byte:02X}"))
             .collect::<String>();
-        let key = format!(r"Local\SwitchEnv-{suffix}");
+        format!(r"Local\SwitchEnv-{suffix}")
+    }
+
+    #[cfg(feature = "windows-integration")]
+    pub fn reopen_existing(root: &std::path::Path, sid: &str, hidden: bool) -> bool {
+        let key = Self::live_key(root, sid);
+        let request = wide(&format!("{key}-open"));
+        let shown = wide(&format!("{key}-shown"));
+        let Ok(_request) =
+            Handle::new(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, request.as_ptr()) })
+        else {
+            return false;
+        };
+        hidden || Self::signal_show(&key, &request, &shown).is_ok()
+    }
+
+    #[cfg(feature = "windows-integration")]
+    pub fn live(root: &std::path::Path, sid: &str, wait: bool) -> io::Result<Self> {
+        let key = Self::live_key(root, sid);
         let mut descriptor = null_mut();
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -241,9 +259,13 @@ impl Instance {
     }
 
     pub fn request_show(&self) -> io::Result<()> {
+        Self::signal_show(&self.key, &self.request_name, &self.shown_name)
+    }
+
+    fn signal_show(key: &str, request_name: &[u16], shown_name: &[u16]) -> io::Result<()> {
         // A single secondary waits on the acknowledgement at a time.
         let opener = Handle::new(unsafe {
-            CreateMutexW(null(), 0, wide(&format!("{}-opener", self.key)).as_ptr())
+            CreateMutexW(null(), 0, wide(&format!("{key}-opener")).as_ptr())
         })?;
         match unsafe { WaitForSingleObject(opener.0, SHOW_TIMEOUT_MS) } {
             WAIT_OBJECT_0 | WAIT_ABANDONED => {}
@@ -252,15 +274,10 @@ impl Instance {
         }
         let started = std::time::Instant::now();
         let result = loop {
-            let request = Handle::new(unsafe {
-                OpenEventW(EVENT_MODIFY_STATE, 0, self.request_name.as_ptr())
-            });
+            let request =
+                Handle::new(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, request_name.as_ptr()) });
             let shown = Handle::new(unsafe {
-                OpenEventW(
-                    EVENT_MODIFY_STATE | SYNCHRONIZE,
-                    0,
-                    self.shown_name.as_ptr(),
-                )
+                OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, 0, shown_name.as_ptr())
             });
             let remaining = SHOW_TIMEOUT_MS.saturating_sub(started.elapsed().as_millis() as u32);
             if let (Ok(request), Ok(shown)) = (request, shown) {

@@ -159,6 +159,24 @@ try {
     Verify-Preserved $oldHash
     Record 'invalid-signature' 'The modified signature was rejected before file replacement.'
 
+    $expectedBytes = [IO.File]::ReadAllBytes($candidate)
+    try {
+        [IO.File]::WriteAllBytes($candidate, $expectedBytes[0..511])
+        Start-Update 1
+        Verify-Preserved $oldHash
+        Record 'partial-download' 'A truncated executable was rejected before replacement.'
+        $expectedBytes[511] = $expectedBytes[511] -bxor 1
+        [IO.File]::WriteAllBytes($candidate, $expectedBytes)
+        Start-Update 1
+        Verify-Preserved $oldHash
+        Record 'invalid-digest' 'A modified executable was rejected with its original signed manifest.'
+    } finally {
+        if ($expectedBytes.Length -gt 511 -and (Hashed $candidate) -ne $newHash) {
+            Copy-Item -LiteralPath (Join-Path $target 'x86_64-pc-windows-msvc/debug/SwitchEnv.exe') -Destination $candidate -Force
+        }
+    }
+    if ((Hashed $candidate) -ne $newHash) { throw 'Could not restore the signed test candidate.' }
+
     $reject = Join-Path $data 'reject-update-probe'
     New-Item -ItemType File -Path $reject | Out-Null
     Start-Update 0
@@ -173,6 +191,16 @@ try {
     $null = Wait-Tray
     Verify-Preserved $oldHash
     Record 'logon-task-after-rollback' 'The original Windows task launched the restored executable on demand.'
+    Stop-Fixture
+
+    $rejectHandoff = Join-Path $data 'reject-update-handoff'
+    New-Item -ItemType File -Path $rejectHandoff | Out-Null
+    Start-Update 0
+    $null = Wait-For { (Test-Path -LiteralPath $result) -and (Get-Content -LiteralPath $result -Raw) -match '新版未完成启动就已退出' } 'The helper did not restore the old build after a failed normal startup.'
+    $null = Wait-Tray
+    Verify-Preserved $oldHash
+    Remove-Item -LiteralPath $rejectHandoff
+    Record 'normal-startup-rollback' 'The probe passed but the real application exited without acknowledging startup. The previous version was restored.'
     Stop-Fixture
 
     Start-Update 0

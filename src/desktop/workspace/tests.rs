@@ -486,3 +486,49 @@ fn safety_identical_group_update_preserves_the_last_meaningful_undo() {
     h.frame();
     assert_eq!(h.persisted().active_profile_ids().count(), 0);
 }
+
+#[test]
+fn background_commit_serializes_writes_and_wakes_the_workspace() {
+    let mut h = Harness::new();
+    let session = &mut h.app.0.session;
+    // Exercise the worker with the file-backed demo environment, never the registry.
+    session.demo = false;
+    let id = &session.state.profiles[0].id;
+    let plan = set_enabled(&session.snapshot, &session.state, id, true, false).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let waker = cpui::Waker::new(move || {
+        let _ = send.send(());
+    });
+    session
+        .submit(Commit::Apply(plan.clone()), waker.clone())
+        .unwrap();
+    assert!(session.busy());
+    assert!(session.submit(Commit::Apply(plan), waker).is_err());
+    receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(session.poll().unwrap().is_ok());
+    assert!(!session.busy());
+    assert_eq!(session.state.active_profile_ids().count(), 1);
+    assert_eq!(h.persisted().history.len(), 1);
+}
+
+#[test]
+fn row_selection_survives_a_case_change_but_not_a_scope_change() {
+    let mut h = Harness::new();
+    h.click("选择 用户 JAVA_HOME", |role| role == Role::CheckBox);
+    let mut value = h.app.0.session.snapshot.get("JAVA_HOME", USER);
+    value.name = "java_home".into();
+    h.app.0.session.snapshot.put(value.clone());
+    h.frame();
+    assert_eq!(h.app.0.table.selected(&h.app.0.rows()).count(), 1);
+    h.app
+        .0
+        .session
+        .snapshot
+        .put(Variable::missing("JAVA_HOME", USER));
+    value.scope = SYSTEM;
+    h.app.0.session.snapshot.put(value);
+    h.frame();
+    assert_eq!(h.app.0.table.selected(&h.app.0.rows()).count(), 0);
+}

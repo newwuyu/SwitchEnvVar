@@ -249,7 +249,16 @@ impl Environment for RegistryEnvironment {
         } else {
             key.delete(&value.name)?;
         }
-        check(unsafe { RegFlushKey(key.0) })?;
+        Ok(())
+    }
+
+    fn flush(&mut self, scopes: &[Scope]) -> Result<()> {
+        for scope in scopes {
+            let (parent, path) = key_for(*scope)?;
+            if let Some(key) = RegistryKey::open(parent, path, KEY_QUERY_VALUE)? {
+                check(unsafe { RegFlushKey(key.0) })?;
+            }
+        }
         Ok(())
     }
 

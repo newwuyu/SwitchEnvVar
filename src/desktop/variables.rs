@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use cpui::{Sort, SortDirection, TableColumn, Ui};
 
-use crate::domain::{SYSTEM, Scope};
+use crate::domain::{Key, SYSTEM, Scope, invariant_uppercase};
 
 pub(super) struct Row {
     pub name: String,
@@ -13,8 +13,8 @@ pub(super) struct Row {
 }
 
 impl Row {
-    pub fn key(&self) -> (Scope, &str) {
-        (self.scope, &self.name)
+    pub fn key(&self) -> Key {
+        Key::new(self.scope, &self.name)
     }
 }
 
@@ -65,7 +65,7 @@ pub(super) enum TableAction {
 #[derive(Default)]
 pub(super) struct VariableTable {
     search: String,
-    selected: BTreeSet<(Scope, String)>,
+    selected: BTreeSet<Key>,
     sort: Option<Sort>,
 }
 
@@ -76,7 +76,7 @@ impl VariableTable {
 
     pub fn selected<'a>(&self, rows: &'a [Row]) -> impl Iterator<Item = &'a Row> {
         rows.iter()
-            .filter(|row| self.selected.contains(&(row.scope, row.name.clone())))
+            .filter(|row| !self.selected.is_empty() && self.selected.contains(&row.key()))
     }
 
     pub fn search_box(&mut self, ui: &mut Ui<'_>) {
@@ -96,32 +96,32 @@ impl VariableTable {
         let mut visible: Vec<_> = variables
             .iter()
             .filter(|row| {
-                [
-                    row.name.as_str(),
-                    row.value.as_str(),
-                    row.description.as_str(),
-                ]
-                .iter()
-                .any(|part| part.to_lowercase().contains(&query))
+                query.is_empty()
+                    || [
+                        row.name.as_str(),
+                        row.value.as_str(),
+                        row.description.as_str(),
+                    ]
+                    .iter()
+                    .any(|part| part.to_lowercase().contains(&query))
             })
             .collect();
         if let Some(sort) = self.sort {
-            visible.sort_by(|a, b| {
-                let order = a
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase());
-                match sort.direction {
-                    SortDirection::Ascending => order,
-                    SortDirection::Descending => order.reverse(),
-                }
-            });
+            visible.sort_by_cached_key(|row| invariant_uppercase(&row.name));
+            if sort.direction == SortDirection::Descending {
+                visible.reverse();
+            }
         }
-        self.selected.retain(|(scope, name)| {
-            visible
-                .iter()
-                .any(|row| row.key() == (*scope, name.as_str()))
-        });
+        let keys: Vec<_> = visible.iter().map(|row| row.key()).collect();
+        let mut indices: BTreeSet<_> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(index, key)| self.selected.contains(key).then_some(index))
+            .collect();
+        if indices.len() != self.selected.len() {
+            self.selected = indices.iter().map(|&index| keys[index].clone()).collect();
+            ui.request_repaint();
+        }
         let mut all = !visible.is_empty() && self.selected.len() == visible.len();
         let mixed = !all && !self.selected.is_empty();
         ui.row()
@@ -136,10 +136,12 @@ impl VariableTable {
                     .changed()
                 {
                     self.selected.clear();
+                    indices.clear();
                     if all {
-                        self.selected
-                            .extend(visible.iter().map(|row| (row.scope, row.name.clone())));
+                        self.selected.extend(keys.iter().cloned());
+                        indices.extend(0..keys.len());
                     }
+                    ui.request_repaint();
                 }
                 ui.text(format_args!(
                     "已选 {} 项 / 共 {} 项",
@@ -161,16 +163,6 @@ impl VariableTable {
             TableColumn::new("应用方式 / 来源").w(122),
             TableColumn::new("描述").w(90),
         ];
-        let keys: Vec<_> = visible.iter().map(|row| row.key()).collect();
-        let mut indices: BTreeSet<_> = visible
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                self.selected
-                    .contains(&(row.scope, row.name.clone()))
-                    .then_some(index)
-            })
-            .collect();
         let mut checkbox_change = None;
         let response = ui.key(&keys, |ui| {
             ui.table(&columns, visible.len())
@@ -181,7 +173,7 @@ impl VariableTable {
                 .show(|line, index| {
                     let row = visible[index];
                     line.cell(|ui| {
-                        let mut checked = self.selected.contains(&(row.scope, row.name.clone()));
+                        let mut checked = self.selected.contains(&keys[index]);
                         if ui
                             .checkbox(&mut checked, "")
                             .tab_stop(false)
@@ -207,13 +199,11 @@ impl VariableTable {
             }
             ui.focus(&response.response());
         }
-        let selected = indices
-            .into_iter()
-            .filter_map(|index| visible.get(index))
-            .map(|row| (row.scope, row.name.clone()))
-            .collect();
-        if self.selected != selected || response.sort_changed() {
-            self.selected = selected;
+        if checkbox_change.is_some() || response.changed() || response.sort_changed() {
+            self.selected = indices
+                .into_iter()
+                .filter_map(|index| keys.get(index).cloned())
+                .collect();
             ui.request_repaint();
         }
         let can_move = can_change && !self.selected.is_empty();

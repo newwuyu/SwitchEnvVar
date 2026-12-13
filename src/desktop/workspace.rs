@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use cpui::{FileDialog, FileDialogOutcome, Key, Shortcut, TableColumn, Ui};
 
-use super::session::Session;
+use super::session::{Commit, Session};
 use super::shell::TrayGroup;
 use super::variables::{Row, TableAction, VariableTable, is_secret, scope_name, shown_value};
 use crate::domain::{
@@ -115,6 +115,8 @@ pub(super) struct Workspace {
     updates: Option<super::updates::UpdateCheck>,
     #[cfg(feature = "windows-integration")]
     update_data: Option<PathBuf>,
+    #[cfg(feature = "windows-integration")]
+    pub(super) ready_marker: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -142,6 +144,8 @@ impl Workspace {
             updates: None,
             #[cfg(feature = "windows-integration")]
             update_data: None,
+            #[cfg(feature = "windows-integration")]
+            ready_marker: None,
         }
     }
 
@@ -159,6 +163,9 @@ impl Workspace {
     }
 
     pub(super) fn request_tray_change(&mut self, group: Option<String>) {
+        if self.busy() {
+            return;
+        }
         self.tray_action = Some(match group {
             Some(id) => {
                 let enable = !self
@@ -170,6 +177,16 @@ impl Workspace {
             }
             None => Action::DisableAll,
         });
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.session.busy()
+    }
+
+    pub(super) fn poll_commit(&mut self) {
+        if let Some(result) = self.session.poll() {
+            self.status = result.unwrap_or_else(|error| error.to_string());
+        }
     }
 
     #[cfg(feature = "windows-integration")]
@@ -205,17 +222,34 @@ impl Workspace {
 
     #[cfg(feature = "windows-integration")]
     pub(super) fn receive_update_result(&mut self) -> bool {
+        if self.busy()
+            || self.variable_editor.is_some()
+            || self.profile_editor.is_some()
+            || self.movement.is_some()
+            || self.pending_preview.is_some()
+            || self.confirmation.is_some()
+            || self.file_operation.is_some()
+        {
+            return false;
+        }
         let Some(updates) = &mut self.updates else {
             return false;
         };
-        updates.receive();
+        updates.receive(self.update_data.as_deref());
         self.update_data
             .as_ref()
             .is_some_and(|data| updates.install_ready(data))
     }
 
     pub fn ui(&mut self, ui: &mut Ui<'_>, tray_available: bool) {
-        if ![
+        if self.busy() {
+            ui.column().fill().p(24).gap(12).children(|ui| {
+                ui.heading("SwitchEnvVar");
+                ui.text("正在核对并应用修改…");
+            });
+            return;
+        }
+        let dialog_open = [
             PROFILE_EDITOR,
             VARIABLE_EDITOR,
             MOVE,
@@ -224,8 +258,8 @@ impl Workspace {
             HELP,
         ]
         .iter()
-        .any(|&key| ui.is_dialog_open(key))
-        {
+        .any(|&key| ui.is_dialog_open(key));
+        if !dialog_open {
             if ui.take_key(Key::F5) {
                 self.reload();
             }
@@ -234,18 +268,7 @@ impl Workspace {
             }
         }
         let previous_page = self.page.clone();
-        let mut action = if self.session.pending.is_none()
-            && ![
-                PROFILE_EDITOR,
-                VARIABLE_EDITOR,
-                MOVE,
-                PREVIEW,
-                CONFIRM,
-                HELP,
-            ]
-            .iter()
-            .any(|&key| ui.is_dialog_open(key))
-        {
+        let mut action = if self.session.pending.is_none() && !dialog_open {
             self.tray_action.take()
         } else {
             None
@@ -387,7 +410,7 @@ impl Workspace {
                 #[cfg(feature = "windows-integration")]
                 if let Some(updates) = &mut self.updates {
                     ui.separator();
-                    updates.ui(ui);
+                    updates.ui(ui, self.update_data.as_deref());
                 }
                 if ui.button("关闭").primary().clicked() {
                     ui.close_dialog(HELP);
@@ -956,16 +979,16 @@ impl Workspace {
             .unwrap_or(false);
         if confirm {
             let preview = self.pending_preview.take().expect("confirmed plan");
-            self.status = match preview {
-                Preview::Apply(plan) => {
-                    let label = format!("已保存 · {}", plan.label);
-                    outcome(self.session.execute(plan), &label)
-                }
-                Preview::Recover(recovery) => {
-                    outcome(self.session.recover(*recovery), "已处理未完成的修改")
-                }
+            let change = match preview {
+                Preview::Apply(plan) => Commit::Apply(plan),
+                Preview::Recover(recovery) => Commit::Recover(recovery),
                 Preview::Inspect(_) => unreachable!("inspection has no apply button"),
             };
+            self.status = self
+                .session
+                .submit(change, ui.waker())
+                .unwrap_or_else(|error| error.to_string());
+            ui.request_repaint();
         }
     }
 }
