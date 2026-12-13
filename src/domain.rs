@@ -112,7 +112,7 @@ fn trimmed(text: &str) -> &str {
     text.trim_matches(char::is_whitespace)
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Key(Scope, String);
 
 impl Key {

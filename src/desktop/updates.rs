@@ -48,6 +48,7 @@ pub(super) struct UpdateCheck {
     checked: Option<Status>,
     checking: bool,
     browser_error: bool,
+    install_blocked: Option<String>,
     waker: Waker,
     download: Option<Receiver<io::Result<(Version, package::Package)>>>,
     result: Option<String>,
@@ -104,6 +105,7 @@ impl UpdateCheck {
             checked: None,
             checking: false,
             browser_error: false,
+            install_blocked: None,
             waker,
             download: None,
             result: std::env::current_exe()
@@ -112,8 +114,17 @@ impl UpdateCheck {
         }
     }
 
-    pub(super) fn receive(&mut self) {
+    pub(super) fn receive(&mut self, data: Option<&Path>) {
+        if self.download.is_some() {
+            return;
+        }
         if let Some(result) = self.results.try_iter().last() {
+            self.install_blocked = match (&result, data) {
+                (Status::Signed(_), Some(data)) => {
+                    install::preflight(data).err().map(|e| e.to_string())
+                }
+                _ => None,
+            };
             self.checked = Some(result);
             self.checking = false;
             self.browser_error = false;
@@ -163,7 +174,7 @@ impl UpdateCheck {
         }
     }
 
-    pub(super) fn ui(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn ui(&mut self, ui: &mut Ui<'_>, data: Option<&Path>) {
         ui.text(format!("当前版本 v{VERSION}"));
         ui.row().gap(8).items_center().children(|ui| {
             let label = if self.checking {
@@ -171,7 +182,11 @@ impl UpdateCheck {
             } else {
                 "检查更新"
             };
-            if ui.button(label).disabled(self.checking).clicked() {
+            if ui
+                .button(label)
+                .disabled(self.checking || self.download.is_some())
+                .clicked()
+            {
                 match self.request.try_send(()) {
                     Ok(()) | Err(TrySendError::Full(())) => self.checking = true,
                     Err(TrySendError::Disconnected(())) => self.checked = Some(Status::Unavailable),
@@ -202,14 +217,22 @@ impl UpdateCheck {
             None => {}
         }
         if let Some(Status::Signed(version)) = &self.checked {
-            ui.text("安装更新后将重启 SwitchEnvVar。");
-            let label = if self.download.is_some() {
-                "正在下载并验证…"
+            if let Some(reason) = &self.install_blocked {
+                ui.text(format!("本机暂时无法自动安装。{reason}"));
+            } else if self.download.is_some() {
+                ui.text("正在下载并验证更新…");
+                if ui.button("取消更新").outline().clicked() {
+                    self.download = None;
+                    self.result = Some("已取消更新。".into());
+                }
             } else {
-                "下载并安装"
-            };
-            if ui.button(label).disabled(self.download.is_some()).clicked() {
-                self.start_download(version.clone());
+                ui.text("安装更新后将重启 SwitchEnvVar。");
+                if ui.button("下载并安装").clicked() {
+                    match data.map(install::preflight).transpose() {
+                        Ok(_) => self.start_download(version.clone()),
+                        Err(error) => self.install_blocked = Some(error.to_string()),
+                    }
+                }
             }
         }
         if let Some(message) = &self.result {

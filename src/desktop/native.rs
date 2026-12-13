@@ -38,6 +38,7 @@ struct Arguments {
     error_log: Option<PathBuf>,
     update_probe: bool,
     update_resume: bool,
+    handoff: Option<uuid::Uuid>,
     fixture: bool,
 }
 
@@ -52,6 +53,10 @@ impl Arguments {
                 Some("--wait-instance") => parsed.wait_instance = true,
                 Some("--update-probe") => parsed.update_probe = true,
                 Some("--update-resume") => parsed.update_resume = true,
+                Some("--update-handoff") => {
+                    let token = inputs.next().ok_or_else(|| invalid("更新缺少启动标识。"))?;
+                    parsed.handoff = Some(uuid::Uuid::parse_str(&token.to_string_lossy())?);
+                }
                 #[cfg(feature = "update-test")]
                 Some("--update-fixture") => parsed.fixture = true,
                 Some("--data-dir") => {
@@ -121,6 +126,12 @@ fn run(args: &Arguments) -> Result<(), Box<dyn Error>> {
         return run_fixture(args, &executable, &root);
     }
     if !elevated() {
+        if args.handoff.is_some() || args.update_probe || args.update_resume {
+            return Err(invalid("更新启动需要来自同一管理员会话。").into());
+        }
+        if !args.wait_instance && Instance::reopen_existing(&root, &sid, args.hidden) {
+            return Ok(());
+        }
         let mut forwarded = vec![
             "--expected-user-sid".into(),
             sid,
@@ -146,12 +157,19 @@ fn run(args: &Arguments) -> Result<(), Box<dyn Error>> {
     if args.update_resume {
         install::wait_for_completion(&executable, false)?;
     }
-    if !args.update_probe && install::check_interrupted(&executable, &root, false)? {
+    let marker = args
+        .handoff
+        .map(|id| install::ready_marker(&executable, id, false))
+        .transpose()?;
+    if marker.is_none()
+        && !args.update_probe
+        && install::check_interrupted(&executable, &root, false)?
+    {
         return Ok(());
     }
     let instance = Instance::live(&root, &sid, args.wait_instance)?;
     if !instance.is_primary() {
-        if args.update_probe {
+        if args.update_probe || marker.is_some() {
             return Err(invalid("新版启动检查遇到另一个运行实例。").into());
         }
         if !args.hidden {
@@ -160,7 +178,8 @@ fn run(args: &Arguments) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let mut store = FileStore::open(&root)?;
-    if args.update_probe && (!root.join("state.json").is_file() || store.load_pending()?.is_some())
+    if (args.update_probe || marker.is_some())
+        && (!root.join("state.json").is_file() || store.load_pending()?.is_some())
     {
         return Err(invalid("新版启动检查未找到可读取的已提交配置。").into());
     }
@@ -192,6 +211,7 @@ fn run(args: &Arguments) -> Result<(), Box<dyn Error>> {
     let migration = startup.migrate_legacy();
     workspace.enable_startup_controls(startup, migration);
     workspace.enable_updates(root);
+    workspace.ready_marker = marker;
     launch(TITLE, args.hidden, instance, workspace)?;
     Ok(())
 }
@@ -203,7 +223,12 @@ fn run_fixture(args: &Arguments, executable: &Path, root: &Path) -> Result<(), B
     if args.update_resume {
         install::wait_for_completion(executable, true)?;
     }
-    if !args.update_probe && install::check_interrupted(executable, root, true)? {
+    let marker = args
+        .handoff
+        .map(|id| install::ready_marker(executable, id, true))
+        .transpose()?;
+    if marker.is_none() && !args.update_probe && install::check_interrupted(executable, root, true)?
+    {
         return Ok(());
     }
     let instance = Instance::demo(root)?;
@@ -213,10 +238,14 @@ fn run_fixture(args: &Arguments, executable: &Path, root: &Path) -> Result<(), B
     if args.update_probe && root.join("reject-update-probe").try_exists()? {
         return Err(invalid("更新验收注入的启动失败。").into());
     }
-    let workspace = Workspace::new(super::demo::open(root)?);
+    let mut workspace = Workspace::new(super::demo::open(root)?);
     if args.update_probe {
         return super::verify_update_startup(DEMO_TITLE, instance, workspace);
     }
+    if marker.is_some() && root.join("reject-update-handoff").try_exists()? {
+        return Err(invalid("更新验收注入的正式启动失败。").into());
+    }
+    workspace.ready_marker = marker;
     launch(DEMO_TITLE, args.hidden, instance, workspace)?;
     Ok(())
 }
@@ -241,7 +270,7 @@ pub fn run_candidate() -> std::process::ExitCode {
         Err(error) => {
             if let Some(log) = parsed.error_log {
                 let _ = std::fs::write(log, error.to_string());
-            } else if !parsed.update_probe {
+            } else if !parsed.update_probe && parsed.handoff.is_none() {
                 error_dialog(TITLE, &error.to_string());
             }
             std::process::ExitCode::from(2)

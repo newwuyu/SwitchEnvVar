@@ -12,6 +12,9 @@ pub trait Environment {
     }
     fn ensure_writable(&mut self, scopes: &[Scope]) -> Result<()>;
     fn write(&mut self, value: &Variable) -> Result<()>;
+    fn flush(&mut self, _scopes: &[Scope]) -> Result<()> {
+        Ok(())
+    }
     fn notify(&mut self);
 }
 
@@ -71,8 +74,8 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
         for change in &plan.changes {
             validate_change(change)?;
         }
-        self.environment
-            .ensure_writable(&scopes_of(&plan.changes))?;
+        let scopes = scopes_of(&plan.changes);
+        self.environment.ensure_writable(&scopes)?;
         let current = self.environment.read()?;
         for condition in &plan.preconditions {
             require_actual(&current, condition)?;
@@ -126,6 +129,7 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
                 attempted.push(change);
                 self.environment.write(&change.after)?;
             }
+            self.environment.flush(&scopes)?;
             let verified = self.environment.read()?;
             for expected in history.after_conditions.as_deref().unwrap_or_default() {
                 require_actual(&verified, expected)?;
@@ -143,6 +147,9 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
                 if self.rollback_change(change).is_err() {
                     restored = false;
                 }
+            }
+            if self.environment.flush(&scopes).is_err() {
+                restored = false;
             }
             if restored {
                 restored = self
@@ -279,12 +286,13 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
         for value in &plan.preconditions {
             require_actual(&snapshot, value)?;
         }
-        self.environment
-            .ensure_writable(&scopes_of(&plan.changes))?;
+        let scopes = scopes_of(&plan.changes);
+        self.environment.ensure_writable(&scopes)?;
         for change in &plan.changes {
             self.require_value(&change.before)?;
             self.environment.write(&change.after)?;
         }
+        self.environment.flush(&scopes)?;
         let verified = self.environment.read()?;
         for change in &pending.transaction.changes {
             require_actual(&verified, &change.before)?;
