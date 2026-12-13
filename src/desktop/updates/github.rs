@@ -107,8 +107,27 @@ impl Drop for HttpHandle {
 }
 
 pub(super) fn download_asset(version: &Version, asset: &str, limit: usize) -> io::Result<Vec<u8>> {
-    let mut url =
+    let url =
         format!("https://github.com/newwuyu/SwitchEnvVar/releases/download/v{version}/{asset}");
+    download(url, limit)
+}
+
+pub(super) fn latest_signed_release() -> io::Result<Status> {
+    let key = package::trusted_key().ok_or_else(|| io::Error::other("缺少可信发布公钥。"))?;
+    let latest =
+        |name| format!("https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/{name}");
+    let manifest = download(latest(package::MANIFEST), package::MAX_MANIFEST)?;
+    let signature = download(latest(package::SIGNATURE), 64)?;
+    let version = package::signed_version(&manifest, &signature, &key)?;
+    let current = Version::parse(VERSION).expect("Cargo package version");
+    Ok(if version.cmp_precedence(&current).is_gt() {
+        Status::Signed(version)
+    } else {
+        Status::Current
+    })
+}
+
+fn download(mut url: String, limit: usize) -> io::Result<Vec<u8>> {
     for _ in 0..4 {
         let (host, path) = asset_location(&url)?;
         let response = get(host, &format!("/{path}"), "", limit)?;
@@ -360,6 +379,15 @@ mod tests {
             }
             Status::Unavailable => panic!("unexpected status for the public release"),
         }
+    }
+
+    #[test]
+    #[ignore = "requires access to the public GitHub Releases CDN"]
+    fn reads_the_signed_manifest_without_the_rest_api() {
+        assert!(matches!(
+            latest_signed_release().unwrap(),
+            Status::Current | Status::Signed(_)
+        ));
     }
 
     #[test]

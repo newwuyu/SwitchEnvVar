@@ -1,7 +1,8 @@
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -15,14 +16,23 @@ use windows_sys::Win32::Security::{
     WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle, WRITE_DAC,
+    WRITE_OWNER,
 };
 
-const RESERVED: u32 =
-    GENERIC_ALL | GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD;
-const WRITE: u32 =
-    RESERVED | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
+const WRITE: u32 = GENERIC_ALL
+    | GENERIC_WRITE
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES;
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
 struct LocalMemory(*mut c_void);
@@ -33,7 +43,48 @@ impl Drop for LocalMemory {
     }
 }
 
-pub(super) fn check(executable: &Path, scratch: &Path) -> io::Result<()> {
+/// Keep the directory chain stable from validation through process handoff.
+/// Opening the directories without FILE_SHARE_DELETE prevents renaming a
+/// writable ancestor while allowing normal file creation in sibling folders.
+#[derive(Default)]
+pub(super) struct PinnedPath {
+    directories: Vec<File>,
+}
+
+impl PinnedPath {
+    fn pin(&mut self, path: &Path) -> io::Result<()> {
+        let directory = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsafe_path(path));
+        }
+        self.directories.push(directory);
+        Ok(())
+    }
+
+    pub(super) fn for_directory(path: &Path) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(unsafe_path(path));
+        }
+        let mut guard = Self::default();
+        let parts: Vec<_> = path
+            .ancestors()
+            .filter(|part| part.parent().is_some())
+            .collect();
+        for part in parts.into_iter().rev() {
+            guard.pin(part)?;
+        }
+        Ok(guard)
+    }
+}
+
+pub(super) fn check(executable: &Path, scratch: Option<&Path>) -> io::Result<PinnedPath> {
+    let install = executable.parent().ok_or_else(|| unsafe_path(executable))?;
+    let mut guard = PinnedPath::for_directory(install)?;
     let mut trusted_installer = null_mut();
     if unsafe {
         ConvertStringSidToSidW(
@@ -45,31 +96,40 @@ pub(super) fn check(executable: &Path, scratch: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let trusted_installer = LocalMemory(trusted_installer);
-    let install = executable.parent().ok_or_else(|| unsafe_path(executable))?;
-    for ancestor in install.ancestors().filter(|part| part.has_root()) {
-        check_acl(
-            ancestor,
-            if ancestor == install { WRITE } else { RESERVED },
-            trusted_installer.0,
-        )?;
-    }
-    if executable.try_exists()? {
-        check_acl(executable, WRITE, trusted_installer.0)?;
-    }
-    if scratch.try_exists()? {
-        check_acl(scratch, WRITE, trusted_installer.0)?;
+    check_acl(install, trusted_installer.0)?;
+    check_file(executable, trusted_installer.0)?;
+    if let Some(scratch) = scratch
+        && scratch.try_exists()?
+    {
+        guard.pin(scratch)?;
+        check_acl(scratch, trusted_installer.0)?;
         for item in fs::read_dir(scratch)? {
-            check_acl(&item?.path(), WRITE, trusted_installer.0)?;
+            check_file(&item?.path(), trusted_installer.0)?;
         }
     }
-    Ok(())
+    Ok(guard)
+}
+
+fn check_file(path: &Path, installer: PSID) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(unsafe_path(path));
+    }
+    check_acl(path, installer)
 }
 
 fn unsafe_path(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "自动更新要求程序及其安装路径由管理员控制。请检查 {} 的权限、所有者和重解析点。",
+            "请检查 {}。程序与更新文件需要管理员写入保护，路径不能包含重解析点。",
             path.display()
         ),
     )
@@ -84,7 +144,7 @@ fn trusted(sid: PSID, installer: PSID) -> bool {
         }
 }
 
-fn check_acl(path: &Path, write_mask: u32, installer: PSID) -> io::Result<()> {
+fn check_acl(path: &Path, installer: PSID) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(unsafe_path(path));
@@ -124,7 +184,7 @@ fn check_acl(path: &Path, write_mask: u32, installer: PSID) -> io::Result<()> {
             // ACCESS_ALLOWED_ACE. Other forms of allow ACE require different parsing.
             0 => {
                 let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
-                if ace.Mask & write_mask != 0
+                if ace.Mask & WRITE != 0
                     && !trusted((&raw const ace.SidStart).cast_mut().cast(), installer)
                 {
                     return Err(unsafe_path(path));
@@ -135,4 +195,51 @@ fn check_acl(path: &Path, write_mask: u32, installer: PSID) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_allows_writable_parents_but_blocks_renames_until_both_processes_release() {
+        let root = std::env::temp_dir().join(format!("switchenv-pins-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("Program Files");
+        let installed = parent.join("SwitchEnv-0.2.0");
+        let renamed = root.join("renamed");
+        fs::create_dir_all(&installed).unwrap();
+        let app = PinnedPath::for_directory(&installed).unwrap();
+        let runner = PinnedPath::for_directory(&installed).unwrap();
+        fs::write(parent.join("unrelated.txt"), b"sibling").unwrap();
+        assert!(fs::rename(&parent, &renamed).is_err());
+        drop(app);
+        assert!(fs::rename(&parent, &renamed).is_err());
+        drop(runner);
+        fs::rename(&parent, &renamed).unwrap();
+        assert_eq!(fs::read(renamed.join("unrelated.txt")).unwrap(), b"sibling");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn metadata_check_can_inspect_the_live_update_lock() {
+        let root = std::env::temp_dir().join(format!("switchenv-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .share_mode(0)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .unwrap();
+        assert!(file.metadata().unwrap().is_file());
+        drop(file);
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
