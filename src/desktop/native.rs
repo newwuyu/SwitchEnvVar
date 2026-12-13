@@ -20,7 +20,7 @@ pub(super) use terminal::open_fresh_terminal;
 const TITLE: &str = "SwitchEnvVar · Windows 环境变量管理与切换";
 const DEMO_TITLE: &str = "SwitchEnvVar · Windows 演示";
 
-pub(super) fn windows_sid() -> std::io::Result<String> {
+pub(crate) fn windows_sid() -> std::io::Result<String> {
     current_sid()
 }
 
@@ -172,7 +172,14 @@ fn run(args: &Arguments) -> Result<(), Box<dyn Error>> {
     {
         return Err(invalid("此数据目录属于另一 Windows 账号。").into());
     }
+    if !args.update_probe {
+        store.protect_user_files(&sid, &state)?;
+    }
     if !root.join("state.json").try_exists()? {
+        let _guard = store.lock_writes()?;
+        if root.join("state.json").try_exists()? || store.load_pending()?.is_some() {
+            return Err(invalid("数据目录刚刚发生变化或有未完成的事务，请检查后重新启动。").into());
+        }
         state.user_sid = Some(sid.clone());
         state.create_profile("我的开发环境", "")?;
         store.save(&state)?;

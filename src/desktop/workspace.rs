@@ -6,7 +6,7 @@ use super::session::Session;
 use super::shell::TrayGroup;
 use super::variables::{Row, TableAction, VariableTable, is_secret, scope_name, shown_value};
 use crate::domain::{
-    Change, Entry, Error, Location, Mode, MoveRequest, Plan, Result, SYSTEM, Scope, USER, Variable,
+    Entry, Error, Location, Mode, MoveRequest, Plan, Result, SYSTEM, Scope, USER, Variable,
     conflict, disable_all, edit, invalid, move_batch, prioritize, protected_name, set_enabled,
     undo,
 };
@@ -71,11 +71,19 @@ enum OwnershipFilter {
     Group(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum PreviewKind {
-    Apply,
-    Inspect,
-    Recover,
+enum Preview {
+    Apply(Plan),
+    Inspect(Plan),
+    Recover(Box<crate::engine::Recovery>),
+}
+
+impl Preview {
+    fn plan(&self) -> &Plan {
+        match self {
+            Self::Apply(plan) | Self::Inspect(plan) => plan,
+            Self::Recover(recovery) => recovery.plan(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -89,8 +97,7 @@ pub(super) struct Workspace {
     page: Page,
     profile_search: String,
     table: VariableTable,
-    pending_preview: Option<Plan>,
-    preview_kind: PreviewKind,
+    pending_preview: Option<Preview>,
     preview_reveal: bool,
     movement: Option<MoveDraft>,
     status: String,
@@ -118,7 +125,6 @@ impl Workspace {
             profile_search: String::new(),
             table: VariableTable::default(),
             pending_preview: None,
-            preview_kind: PreviewKind::Apply,
             preview_reveal: false,
             movement: None,
             status: String::new(),
@@ -221,7 +227,7 @@ impl Workspace {
         .any(|&key| ui.is_dialog_open(key))
         {
             if ui.take_key(Key::F5) {
-                self.status = outcome(self.session.refresh(), "已重新读取环境变量");
+                self.reload();
             }
             if self.session.pending.is_none() && ui.shortcut_pressed(Shortcut::command('n')) {
                 self.open_profile_editor(ui, None);
@@ -547,11 +553,21 @@ impl Workspace {
         }
     }
 
+    fn reload(&mut self) {
+        self.status = outcome(self.session.reload(), "已重新读取配置和环境变量");
+        if let Page::Profile(id) = &self.page
+            && self.session.state.profile(id).is_err()
+        {
+            self.page = Page::Local;
+            self.table.clear_selection();
+        }
+    }
+
     fn page_actions(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
         let allowed = self.session.pending.is_none();
         ui.row().gap(8).children(|ui| {
             if ui.button("刷新").ghost().clicked() {
-                self.status = outcome(self.session.refresh(), "已重新读取 Windows 环境变量");
+                self.reload();
             }
             if ui.button("新建终端").outline().clicked() {
                 self.open_terminal();
@@ -562,7 +578,7 @@ impl Workspace {
                     if ui
                         .button("恢复上次状态")
                         .primary()
-                        .disabled(!allowed || self.session.state.history.is_empty())
+                        .disabled(!allowed || self.session.state.latest_change().is_none())
                         .clicked()
                     {
                         *action = Some(Action::Undo);
@@ -705,8 +721,7 @@ impl Workspace {
                 snapshot,
                 state,
                 state
-                    .history
-                    .first()
+                    .latest_change()
                     .ok_or_else(|| invalid("没有可恢复的操作。"))?,
             ),
             _ => unreachable!("group management actions do not produce plans"),
@@ -739,7 +754,7 @@ impl Workspace {
                 composition_note: item.composition_note.clone(),
                 ..Plan::default()
             };
-            self.show_preview(ui, view, PreviewKind::Inspect);
+            self.show_preview(ui, Preview::Inspect(view));
         }
     }
 
@@ -838,29 +853,31 @@ impl Workspace {
 
     fn open_preview(&mut self, ui: &mut Ui<'_>, plan: Result<Plan>) {
         match plan {
-            Ok(plan) => self.show_preview(ui, plan, PreviewKind::Apply),
+            Ok(plan) if !plan.has_effect() => self.status = "当前配置已生效，无需重复应用。".into(),
+            Ok(plan) => self.show_preview(ui, Preview::Apply(plan)),
             Err(error) => self.status = error.to_string(),
         }
     }
 
-    fn show_preview(&mut self, ui: &mut Ui<'_>, plan: Plan, kind: PreviewKind) {
-        self.pending_preview = Some(plan);
-        self.preview_kind = kind;
+    fn show_preview(&mut self, ui: &mut Ui<'_>, preview: Preview) {
+        self.pending_preview = Some(preview);
         self.preview_reveal = false;
         ui.open_dialog(PREVIEW);
     }
 
     fn preview_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(plan) = &self.pending_preview else {
+        let Some(preview) = &self.pending_preview else {
             return;
         };
         if !ui.is_dialog_open(PREVIEW) {
             self.pending_preview = None;
             return;
         }
+        let plan = preview.plan();
+        let inspecting = matches!(preview, Preview::Inspect(_));
         let confirm = ui
             .dialog(PREVIEW)
-            .title(if self.preview_kind == PreviewKind::Inspect {
+            .title(if inspecting {
                 "切换记录详情"
             } else {
                 "变更预览"
@@ -927,7 +944,7 @@ impl Workspace {
                     });
                 });
                 ui.checkbox(&mut self.preview_reveal, "显示敏感值");
-                if self.preview_kind == PreviewKind::Inspect {
+                if inspecting {
                     if ui.button("关闭").outline().clicked() {
                         ui.close_dialog(PREVIEW);
                     }
@@ -938,12 +955,16 @@ impl Workspace {
             })
             .unwrap_or(false);
         if confirm {
-            let plan = self.pending_preview.take().expect("confirmed plan");
-            let label = format!("已保存 · {}", plan.label);
-            self.status = match self.preview_kind {
-                PreviewKind::Apply => outcome(self.session.execute(plan), &label),
-                PreviewKind::Recover => outcome(self.session.recover(), "已恢复未完成的修改"),
-                PreviewKind::Inspect => unreachable!("inspection has no apply button"),
+            let preview = self.pending_preview.take().expect("confirmed plan");
+            self.status = match preview {
+                Preview::Apply(plan) => {
+                    let label = format!("已保存 · {}", plan.label);
+                    outcome(self.session.execute(plan), &label)
+                }
+                Preview::Recover(recovery) => {
+                    outcome(self.session.recover(*recovery), "已处理未完成的修改")
+                }
+                Preview::Inspect(_) => unreachable!("inspection has no apply button"),
             };
         }
     }

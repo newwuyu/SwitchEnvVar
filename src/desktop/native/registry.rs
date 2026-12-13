@@ -49,7 +49,7 @@ impl RegistryKey {
                 0,
                 null(),
                 REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
                 null(),
                 &mut key,
                 null_mut(),
@@ -170,6 +170,22 @@ fn key_for(scope: Scope) -> Result<(HKEY, &'static str)> {
 }
 
 impl Environment for RegistryEnvironment {
+    fn read_value(&mut self, name: &str, scope: Scope) -> Result<Variable> {
+        let (parent, path) = key_for(scope)?;
+        if let Some(key) = RegistryKey::open(parent, path, KEY_QUERY_VALUE)?
+            && let Some((kind, value)) = key.value(name)?
+        {
+            return Ok(Variable {
+                name: name.to_owned(),
+                scope,
+                value,
+                kind: kind as i32,
+                exists: true,
+            });
+        }
+        Ok(Variable::missing(name, scope))
+    }
+
     fn read(&mut self) -> Result<Snapshot> {
         let mut snapshot = Snapshot::default();
         for scope in [USER, SYSTEM] {
@@ -195,7 +211,9 @@ impl Environment for RegistryEnvironment {
     fn ensure_writable(&mut self, scopes: &[Scope]) -> Result<()> {
         for &scope in scopes {
             let (parent, path) = key_for(scope)?;
-            if RegistryKey::open(parent, path, KEY_SET_VALUE)?.is_none() && scope == SYSTEM {
+            if RegistryKey::open(parent, path, KEY_QUERY_VALUE | KEY_SET_VALUE)?.is_none()
+                && scope == SYSTEM
+            {
                 return Err(invalid("找不到系统环境变量注册表项。"));
             }
         }
@@ -204,7 +222,7 @@ impl Environment for RegistryEnvironment {
 
     fn write(&mut self, value: &Variable) -> Result<()> {
         let (parent, path) = key_for(value.scope)?;
-        let existing = RegistryKey::open(parent, path, KEY_SET_VALUE)?;
+        let existing = RegistryKey::open(parent, path, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
         if existing.is_none() && !value.exists {
             return Ok(());
         }

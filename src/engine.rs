@@ -7,6 +7,9 @@ use crate::domain::{
 
 pub trait Environment {
     fn read(&mut self) -> Result<Snapshot>;
+    fn read_value(&mut self, name: &str, scope: Scope) -> Result<Variable> {
+        Ok(self.read()?.get(name, scope))
+    }
     fn ensure_writable(&mut self, scopes: &[Scope]) -> Result<()>;
     fn write(&mut self, value: &Variable) -> Result<()>;
     fn notify(&mut self);
@@ -15,6 +18,9 @@ pub trait Environment {
 impl Environment for Snapshot {
     fn read(&mut self) -> Result<Snapshot> {
         Ok(self.clone())
+    }
+    fn read_value(&mut self, name: &str, scope: Scope) -> Result<Variable> {
+        Ok(self.get(name, scope))
     }
     fn ensure_writable(&mut self, _: &[Scope]) -> Result<()> {
         Ok(())
@@ -27,6 +33,14 @@ impl Environment for Snapshot {
 }
 
 pub trait Store {
+    /// Hold the guard across journal creation, environment writes and commit or rollback.
+    /// In-memory stores already have an exclusive mutable borrow.
+    fn lock_writes(&self) -> Result<impl Sized + use<Self>> {
+        Ok(())
+    }
+    fn require_current(&self, _expected: &State) -> Result<()> {
+        Ok(())
+    }
     fn load(&self) -> Result<State>;
     fn save(&mut self, state: &State) -> Result<()>;
     fn load_pending(&self) -> Result<Option<Pending>>;
@@ -41,6 +55,8 @@ pub struct Engine<'a, E: ?Sized, S> {
 
 impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
     pub fn execute(&mut self, plan: Plan, state: &State) -> Result<State> {
+        let _guard = self.store.lock_writes()?;
+        self.store.require_current(state)?;
         if self.store.load_pending()?.is_some() {
             return Err(Error::Pending);
         }
@@ -49,6 +65,9 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
         }
         ProfileEntryChange::validate_all(&plan.profile_changes, state)?;
         DescriptionChange::validate_all(&plan.description_changes, state)?;
+        if !plan.has_effect() {
+            return Ok(state.clone());
+        }
         for change in &plan.changes {
             validate_change(change)?;
         }
@@ -94,21 +113,26 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
         );
         next.history.insert(0, history.clone());
         next.history.truncate(100);
-        self.store.save_pending(&Pending {
+        let journal = Pending {
             transaction: history.clone(),
             before_state: state.clone(),
-        })?;
+        };
+        self.store.save_pending(&journal)?;
 
         let mut attempted = Vec::new();
         let commit = (|| {
             for change in &history.changes {
-                require_actual(&self.environment.read()?, &change.before)?;
+                self.require_value(&change.before)?;
                 attempted.push(change);
                 self.environment.write(&change.after)?;
             }
             let verified = self.environment.read()?;
             for expected in history.after_conditions.as_deref().unwrap_or_default() {
                 require_actual(&verified, expected)?;
+            }
+            self.store.require_current(state)?;
+            if self.store.load_pending()?.as_ref() != Some(&journal) {
+                return Err(conflict("保存期间事务日志已变化，请核对恢复记录。"));
             }
             self.store.save(&next)
         })();
@@ -121,7 +145,11 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
                 }
             }
             if restored {
-                restored = self.store.clear_pending().is_ok();
+                restored = self
+                    .store
+                    .load_pending()
+                    .is_ok_and(|record| record.as_ref() == Some(&journal))
+                    && self.store.clear_pending().is_ok();
             }
             self.environment.notify();
             let recovery = if restored {
@@ -135,12 +163,20 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
             });
         }
         // A persisted history ID makes a leftover journal safe to clean on the next startup.
-        let _ = self.store.clear_pending();
+        if self
+            .store
+            .load_pending()
+            .is_ok_and(|record| record.as_ref() == Some(&journal))
+        {
+            let _ = self.store.clear_pending();
+        }
         self.environment.notify();
         Ok(next)
     }
 
     pub fn clean_committed_journal(&mut self, state: &State) -> Result<()> {
+        let _guard = self.store.lock_writes()?;
+        self.store.require_current(state)?;
         if let Some(pending) = self.store.load_pending()?
             && state
                 .history
@@ -152,27 +188,110 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
         Ok(())
     }
 
-    pub fn recover(&mut self, state: &State) -> Result<State> {
+    pub fn preview_recovery(&mut self, state: &State) -> Result<Option<Recovery>> {
+        self.store.require_current(state)?;
         let Some(pending) = self.store.load_pending()? else {
-            return Ok(state.clone());
+            return Ok(None);
         };
         if state
             .history
             .iter()
             .any(|item| item.id == pending.transaction.id)
         {
+            return Ok(Some(Recovery {
+                plan: Plan {
+                    label: "清理已提交事务的残留记录".into(),
+                    ..Plan::default()
+                },
+                pending,
+                committed: true,
+            }));
+        }
+        let mut before = pending.before_state.clone();
+        before.normalize()?;
+        if &before != state {
+            return Err(conflict(
+                "当前配置与未完成事务的恢复基准不一致，请核对备份。",
+            ));
+        }
+        let snapshot = self.environment.read()?;
+        let mut plan = Plan {
+            label: format!("恢复未完成的修改 · {}", pending.transaction.label),
+            ..Plan::default()
+        };
+        let mut seen = BTreeSet::new();
+        for change in pending.transaction.changes.iter().rev() {
+            validate_change(change)?;
+            if !seen.insert(change.before.key()) {
+                return Err(invalid("恢复记录包含重复变量。"));
+            }
+            let actual = snapshot.get(&change.after.name, change.after.scope);
+            if !actual.same_value(&change.before) {
+                if !actual.same_value(&change.after) {
+                    return Err(conflict(format!(
+                        "{} 已被其他软件修改，恢复记录已保留。",
+                        actual.name
+                    )));
+                }
+                plan.changes.push(Change {
+                    before: actual.clone(),
+                    after: change.before.clone(),
+                });
+            }
+            // A key already restored at preview time must stay untouched.
+            plan.preconditions.push(actual);
+        }
+        Ok(Some(Recovery {
+            plan,
+            pending,
+            committed: false,
+        }))
+    }
+
+    pub fn recover_confirmed(&mut self, state: &State, recovery: Recovery) -> Result<State> {
+        let _guard = self.store.lock_writes()?;
+        self.store.require_current(state)?;
+        let Recovery {
+            plan,
+            pending,
+            committed,
+        } = recovery;
+        if self.store.load_pending()?.as_ref() != Some(&pending) {
+            return Err(conflict("恢复记录已变化，请重新预览。"));
+        }
+        if committed {
+            if !state
+                .history
+                .iter()
+                .any(|item| item.id == pending.transaction.id)
+            {
+                return Err(conflict("事务提交状态已变化，请重新预览。"));
+            }
             self.store.clear_pending()?;
             return Ok(state.clone());
         }
-        let mut before = pending.before_state;
+        let mut before = pending.before_state.clone();
         before.normalize()?;
-        let changes = pending.transaction.changes;
-        for change in &changes {
-            validate_change(change)?;
+        if &before != state {
+            return Err(conflict("恢复基准已变化，请重新预览。"));
         }
-        self.environment.ensure_writable(&scopes_of(&changes))?;
-        for change in changes.iter().rev() {
-            self.rollback_change(change)?;
+        let snapshot = self.environment.read()?;
+        for value in &plan.preconditions {
+            require_actual(&snapshot, value)?;
+        }
+        self.environment
+            .ensure_writable(&scopes_of(&plan.changes))?;
+        for change in &plan.changes {
+            self.require_value(&change.before)?;
+            self.environment.write(&change.after)?;
+        }
+        let verified = self.environment.read()?;
+        for change in &pending.transaction.changes {
+            require_actual(&verified, &change.before)?;
+        }
+        self.store.require_current(state)?;
+        if self.store.load_pending()?.as_ref() != Some(&pending) {
+            return Err(conflict("恢复记录已变化，已保留记录供重新预览。"));
         }
         self.store.save(&before)?;
         self.store.clear_pending()?;
@@ -180,11 +299,30 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
         Ok(before)
     }
 
+    pub fn recover(&mut self, state: &State) -> Result<State> {
+        match self.preview_recovery(state)? {
+            Some(recovery) => self.recover_confirmed(state, recovery),
+            None => Ok(state.clone()),
+        }
+    }
+
+    fn require_value(&mut self, expected: &Variable) -> Result<()> {
+        let actual = self
+            .environment
+            .read_value(&expected.name, expected.scope)?;
+        if !actual.same_value(expected) {
+            return Err(conflict(format!(
+                "{} 的环境值发生了变化，请重新预览。",
+                expected.name
+            )));
+        }
+        Ok(())
+    }
+
     fn rollback_change(&mut self, change: &Change) -> Result<()> {
         let actual = self
             .environment
-            .read()?
-            .get(&change.after.name, change.after.scope);
+            .read_value(&change.after.name, change.after.scope)?;
         if actual.same_value(&change.after) {
             self.environment.write(&change.before)?;
         } else if !actual.same_value(&change.before) {
@@ -194,6 +332,21 @@ impl<E: Environment + ?Sized, S: Store> Engine<'_, E, S> {
             )));
         }
         Ok(())
+    }
+}
+
+/// The UI only borrows the display plan. Confirmation consumes the exact journal
+/// and preconditions captured for it.
+#[derive(Debug)]
+pub struct Recovery {
+    plan: Plan,
+    pending: Pending,
+    committed: bool,
+}
+
+impl Recovery {
+    pub fn plan(&self) -> &Plan {
+        &self.plan
     }
 }
 

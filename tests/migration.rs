@@ -480,6 +480,96 @@ fn windows_invariant_keys_do_not_merge_distinct_legacy_names() {
 }
 
 #[test]
+fn safety_write_guard_excludes_another_instance_and_releases_after_drop() -> Result<()> {
+    let temporary = TestDirectory::new()?;
+    let first = FileStore::open(&temporary.0)?;
+    let other = FileStore::open(&temporary.0)?;
+    let lock = first.lock_writes()?;
+    assert!(matches!(other.lock_writes(), Err(Error::Conflict(_))));
+    drop(lock);
+    let _next = other.lock_writes()?;
+    Ok(())
+}
+
+#[test]
+fn safety_recovery_refuses_to_confirm_a_replaced_journal() -> Result<()> {
+    let mut environment = Snapshot::default();
+    let initial = State::default();
+    let mut store = MemoryStore::default();
+    let plan = edit(
+        &environment,
+        &initial,
+        &entry("DEMO_A", "new", USER, STRING, Mode::Set),
+    )?;
+    let next = Engine {
+        environment: &mut environment,
+        store: &mut store,
+    }
+    .execute(plan, &initial)?;
+    store.pending = Some(Pending {
+        transaction: next.history[0].clone(),
+        before_state: initial.clone(),
+    });
+    store.state = initial.clone();
+    let preview = Engine {
+        environment: &mut environment,
+        store: &mut store,
+    }
+    .preview_recovery(&initial)?
+    .unwrap();
+    store
+        .pending
+        .as_mut()
+        .unwrap()
+        .transaction
+        .id
+        .push_str("-replaced");
+    let result = Engine {
+        environment: &mut environment,
+        store: &mut store,
+    }
+    .recover_confirmed(&initial, preview);
+    assert!(matches!(result, Err(Error::Conflict(_))));
+    assert_eq!(environment.get("DEMO_A", USER).value, "new");
+    assert!(store.pending.is_some());
+    Ok(())
+}
+
+#[test]
+fn safety_equal_value_ownership_is_meaningful_even_with_no_registry_writes() -> Result<()> {
+    let mut state = State::default();
+    state.profiles.push(profile(
+        "group",
+        vec![entry("LANG", "same", USER, STRING, Mode::Set)],
+    ));
+    let mut environment = Snapshot::default();
+    environment.put(variable("LANG", "same", USER, STRING));
+    let mut store = MemoryStore::default();
+    let plan = set_enabled(&environment, &state, "group", true, false)?;
+    assert!(plan.changes.is_empty() && plan.has_effect());
+    let mut next = Engine {
+        environment: &mut environment,
+        store: &mut store,
+    }
+    .execute(plan, &state)?;
+    let prior_id = next.history[0].id.clone();
+    let mut empty = serde_json::to_value(&next.history[0])?;
+    empty["Id"] = "legacy-noop".into();
+    empty["BeforeGroups"] = empty["AfterGroups"].clone();
+    next.history.insert(0, serde_json::from_value(empty)?);
+    assert_eq!(next.latest_change().unwrap().id, prior_id);
+    let undo_plan = undo(&environment, &next, next.latest_change().unwrap())?;
+    assert!(undo_plan.changes.is_empty() && undo_plan.has_effect());
+    let reverted = Engine {
+        environment: &mut environment,
+        store: &mut store,
+    }
+    .execute(undo_plan, &next)?;
+    assert_eq!(reverted.active_profile_ids().count(), 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "run test-rust-store-compat.ps1 to produce the fixture with C# 0.2.3"]
 fn real_csharp_roundtrip() -> Result<()> {
     let dir = PathBuf::from(

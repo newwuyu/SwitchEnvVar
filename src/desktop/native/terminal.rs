@@ -6,7 +6,7 @@ use std::process::Command;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::Security::TOKEN_QUERY;
+use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -20,7 +20,14 @@ pub(in crate::desktop) fn open_fresh_terminal() -> crate::domain::Result<()> {
     let executable = PathBuf::from(OsString::from_wide(&system[..length]))
         .join(r"WindowsPowerShell\v1.0\powershell.exe");
     let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut token,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error().into());
     }
     let mut block = null_mut();
