@@ -21,7 +21,7 @@ SwitchEnvVar manages and switches Windows environment variables with composable 
 
 从 SwitchEnv 升级时，退出旧版，然后覆盖原目录中的程序文件并保留 `data`。新版沿用 `SwitchEnv.exe` 和原有登录任务，可继续使用已有数据和开机自启设置。
 
-登录自启以管理员权限运行。使用登录自启或一键更新时，请将程序放在仅管理员可修改的目录，例如系统盘的 `Program Files`。设置步骤见[使用说明](使用说明.md)。
+登录自启以管理员权限运行。请保护安装目录和程序文件，仅允许受信任的管理员修改。自 0.4.2 起，即使上级目录允许普通用户写入，也可以在受保护的原安装目录更新。设置步骤见[使用说明](使用说明.md)。
 
 ## 从源码构建
 

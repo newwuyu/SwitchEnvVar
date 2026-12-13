@@ -1,16 +1,19 @@
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, LocalFree, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, LookupAccountNameW, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::{
-    IsUserAnAdmin, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW,
+    IsUserAnAdmin, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -129,6 +132,22 @@ pub(super) fn request_elevation(
     directory: &Path,
     arguments: &[String],
 ) -> Result<()> {
+    launch_elevated(executable, directory, arguments, false)
+}
+
+pub(in crate::desktop) fn authorize_update(executable: &Path, arguments: &[String]) -> Result<()> {
+    let directory = executable
+        .parent()
+        .ok_or_else(|| invalid("找不到程序目录。"))?;
+    launch_elevated(executable, directory, arguments, true)
+}
+
+fn launch_elevated(
+    executable: &Path,
+    directory: &Path,
+    arguments: &[String],
+    wait_for_staging: bool,
+) -> Result<()> {
     let quoted = arguments
         .iter()
         .map(|arg| quote(arg))
@@ -142,7 +161,12 @@ pub(super) fn request_elevation(
     );
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_FLAG_NO_UI
+            | if wait_for_staging {
+                SEE_MASK_NOCLOSEPROCESS
+            } else {
+                0
+            },
         lpVerb: verb.as_ptr(),
         lpFile: file.as_ptr(),
         lpParameters: parameters.as_ptr(),
@@ -152,8 +176,28 @@ pub(super) fn request_elevation(
     };
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_CANCELLED as i32) {
-            return Err(error.into());
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return if wait_for_staging {
+                Err(invalid("已取消管理员确认，当前版本继续运行。"))
+            } else {
+                Ok(())
+            };
+        }
+        return Err(error.into());
+    }
+    if wait_for_staging {
+        if info.hProcess.is_null() {
+            return Err(invalid("未取得更新进程句柄，当前版本继续运行。"));
+        }
+        let child = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+        let mut code = 0;
+        if unsafe { WaitForSingleObject(child.as_raw_handle(), 30_000) } != WAIT_OBJECT_0
+            || unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0
+            || code != 0
+        {
+            return Err(invalid(
+                "管理员更新准备未完成，请核对账号和安装目录权限后重试。",
+            ));
         }
     }
     Ok(())

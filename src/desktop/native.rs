@@ -12,6 +12,7 @@ use super::{Instance, Workspace, error_dialog, launch, run_demo};
 use crate::domain::invalid;
 use crate::engine::Store;
 use crate::store::FileStore;
+pub(super) use bootstrap::authorize_update;
 use bootstrap::{current_sid, elevated, request_elevation};
 use registry::RegistryEnvironment;
 pub(super) use startup::Startup;

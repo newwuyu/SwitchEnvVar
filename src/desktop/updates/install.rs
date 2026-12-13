@@ -21,7 +21,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
 
 use super::package::{MANIFEST, PAYLOAD, Package, SIGNATURE};
-use crate::domain::Result;
+use crate::desktop::native;
+use crate::domain::{Result, invalid};
 use crate::store::{read_json, write_json};
 
 const APPLICATION: &str = "SwitchEnv.exe";
@@ -38,6 +39,8 @@ struct Journal {
     next_sha256: String,
     #[serde(default)]
     handoff: Option<uuid::Uuid>,
+    #[serde(default)]
+    runner_ack: bool,
 }
 
 struct Layout {
@@ -80,11 +83,13 @@ impl Layout {
             .open(self.scratch.join("lock"))
     }
 
-    fn trusted(&self, fixture: bool) -> io::Result<()> {
+    fn trusted(&self, fixture: bool) -> io::Result<permissions::PinnedPath> {
         if fixture && cfg!(feature = "update-test") && !crate::desktop::native::is_elevated() {
-            return Ok(());
+            return permissions::PinnedPath::for_directory(
+                self.executable.parent().ok_or_else(unsupported_path)?,
+            );
         }
-        permissions::check(&self.executable, &self.scratch)
+        permissions::check(&self.executable, Some(&self.scratch))
     }
 }
 
@@ -94,7 +99,16 @@ fn unsupported_path() -> io::Error {
 
 pub(super) fn preflight(data: &Path) -> io::Result<()> {
     let layout = Layout::for_application(&std::env::current_exe()?)?;
-    layout.trusted(false)?;
+    if !native::is_elevated() {
+        // The elevated copy will validate and write its own protected work area.
+        // Checking that area here could hide the UAC action from a read-only user.
+        let _guard = permissions::check(&layout.executable, None)?;
+        return match check_data(data) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            result => result,
+        };
+    }
+    let _guard = layout.trusted(false)?;
     check_data(data)?;
     if layout.scratch.join(JOURNAL).try_exists()? {
         return Err(io::Error::other("上次更新仍需恢复，请重新启动程序。"));
@@ -109,33 +123,117 @@ pub(super) fn stage(
     fixture: bool,
 ) -> Result<()> {
     package.verify(version)?;
-    check_data(data)?;
     let layout = Layout::for_application(&std::env::current_exe()?)?;
-    layout.trusted(fixture)?;
+    if !fixture && !native::is_elevated() {
+        return stage_with_consent(&layout, version, package, data);
+    }
+    stage_verified(&layout, version, package, data, fixture, std::process::id())
+}
+
+fn stage_with_consent(
+    layout: &Layout,
+    version: &Version,
+    package: &Package,
+    data: &Path,
+) -> Result<()> {
+    let _guard = permissions::check(&layout.executable, None)?;
+    let token = uuid::Uuid::new_v4();
+    let directory = transfer_directory(token);
+    fs::create_dir(&directory)?;
+    // Only signed data crosses the elevation boundary. Never run a program
+    // from this user-writable transfer folder or trust it after the UAC prompt.
+    let result = (|| {
+        for (name, bytes) in package.files() {
+            File::create_new(directory.join(name))?.write_all(bytes)?;
+        }
+        native::authorize_update(
+            &layout.executable,
+            &[
+                "--update-authorize".into(),
+                native::windows_sid()?,
+                std::process::id().to_string(),
+                version.to_string(),
+                data.to_str().ok_or_else(unsupported_path)?.to_owned(),
+                token.to_string(),
+            ],
+        )
+    })();
+    for name in [MANIFEST, SIGNATURE, PAYLOAD] {
+        let _ = fs::remove_file(directory.join(name));
+    }
+    let _ = fs::remove_dir(directory);
+    result
+}
+
+fn transfer_directory(token: uuid::Uuid) -> PathBuf {
+    std::env::temp_dir().join(format!("SwitchEnvVar-package-{token}"))
+}
+
+fn elevated_stage(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    if !native::is_elevated() || next_text(&mut arguments)? != native::windows_sid()? {
+        return Err(invalid("请以当前 Windows 账号确认更新。"));
+    }
+    let parent = next_text(&mut arguments)?
+        .parse::<u32>()
+        .map_err(io::Error::other)?;
+    let version = Version::parse(&next_text(&mut arguments)?).map_err(io::Error::other)?;
+    let data = PathBuf::from(arguments.next().ok_or_else(unsupported_path)?);
+    let token = uuid::Uuid::parse_str(&next_text(&mut arguments)?).map_err(io::Error::other)?;
+    if !data.is_absolute() || arguments.next().is_some() || parent == 0 {
+        return Err(unsupported_path().into());
+    }
+    let layout = Layout::for_application(&std::env::current_exe()?)?;
+    let package = Package::read(&transfer_directory(token))?;
+    package.verify(&version)?;
+    stage_verified(&layout, &version, &package, &data, false, parent)
+}
+
+fn stage_verified(
+    layout: &Layout,
+    version: &Version,
+    package: &Package,
+    data: &Path,
+    fixture: bool,
+    parent: u32,
+) -> Result<()> {
+    let _parent_guard = layout.trusted(fixture)?;
+    check_data(data)?;
     fs::create_dir_all(&layout.scratch)?;
-    layout.trusted(fixture)?;
+    let _guard = layout.trusted(fixture)?;
     let _lock = layout.lock()?;
     if layout.scratch.join(JOURNAL).try_exists()? {
         return Err(io::Error::other("上次更新仍需恢复。请先重新打开 SwitchEnvVar。").into());
     }
-    for (file, bytes) in [
-        (MANIFEST, &package.manifest),
-        (SIGNATURE, &package.signature),
-        (PAYLOAD, &package.executable),
-    ] {
+    for (file, bytes) in package.files() {
         flush(&layout.scratch.join(file), bytes)?;
     }
     let runner = layout.scratch.join(RUNNER);
     fs::copy(&layout.executable, &runner)?;
-    layout.trusted(fixture)?;
-    Command::new(runner)
+    let _verified = layout.trusted(fixture)?;
+    let mut command = Command::new(runner);
+    command
         .arg("--update-internal-apply")
-        .arg(std::process::id().to_string())
+        .arg(parent.to_string())
         .arg(data)
         .arg(version.to_string())
-        .arg(if fixture { "fixture" } else { "live" })
-        .spawn()?;
+        .arg(if fixture { "fixture" } else { "live" });
+    start_pinned_helper(layout, command)?;
     Ok(())
+}
+
+fn start_pinned_helper(layout: &Layout, mut command: Command) -> io::Result<()> {
+    // Keep the parent's handles until the helper holds its own pins. The helper
+    // signals *before* waiting for the write lock and for the old app to exit.
+    let id = uuid::Uuid::new_v4();
+    let marker = layout.scratch.join(format!("pinned-{id}"));
+    let mut child = command.arg(id.to_string()).spawn()?;
+    let result = wait_for_ready(&mut child, &marker);
+    if result.is_err() && child.try_wait()?.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = fs::remove_file(marker);
+    result
 }
 
 pub(in crate::desktop) fn check_interrupted(
@@ -160,7 +258,7 @@ pub(in crate::desktop) fn check_interrupted(
         }
         return Ok(false);
     }
-    layout.trusted(fixture)?;
+    let _guard = layout.trusted(fixture)?;
     let _lock = match layout.lock() {
         Ok(lock) => lock,
         Err(error) if error.raw_os_error() == Some(32) => return Ok(true),
@@ -175,12 +273,18 @@ pub(in crate::desktop) fn check_interrupted(
     if hash(&runner)? != journal.previous_sha256 {
         return Err(io::Error::other("更新恢复程序与上次安装的程序不匹配。").into());
     }
-    Command::new(runner)
+    let mut command = Command::new(runner);
+    command
         .arg("--update-internal-recover")
         .arg(std::process::id().to_string())
         .arg(data)
-        .arg(if fixture { "fixture" } else { "live" })
-        .spawn()?;
+        .arg(if fixture { "fixture" } else { "live" });
+    if journal.runner_ack {
+        start_pinned_helper(&layout, command)?;
+    } else {
+        // Pre-0.4.2 recovery helpers do not understand the handshake argument.
+        command.spawn()?;
+    }
     Ok(true)
 }
 
@@ -189,7 +293,7 @@ pub(in crate::desktop) fn startup_report(executable: &Path) -> Option<String> {
     if !layout.scratch.is_dir() || layout.scratch.join(JOURNAL).exists() {
         return None;
     }
-    layout.trusted(false).ok()?;
+    let _guard = layout.trusted(false).ok()?;
     let mut report = String::new();
     File::open(layout.scratch.join(REPORT))
         .ok()?
@@ -205,7 +309,7 @@ pub(in crate::desktop) fn ready_marker(
     fixture: bool,
 ) -> io::Result<PathBuf> {
     let layout = Layout::for_application(executable)?;
-    layout.trusted(fixture)?;
+    let _guard = layout.trusted(fixture)?;
     let journal: Journal = read_json(&layout.scratch.join(JOURNAL))
         .map_err(io::Error::other)?
         .ok_or_else(unsupported_path)?;
@@ -220,7 +324,7 @@ pub(in crate::desktop) fn ready_marker(
 
 pub(in crate::desktop) fn wait_for_completion(executable: &Path, fixture: bool) -> io::Result<()> {
     let layout = Layout::for_application(executable)?;
-    layout.trusted(fixture)?;
+    let _guard = layout.trusted(fixture)?;
     wait_for_lock(&layout)?;
     Ok(())
 }
@@ -228,6 +332,9 @@ pub(in crate::desktop) fn wait_for_completion(executable: &Path, fixture: bool) 
 pub(in crate::desktop) fn dispatch() -> Option<Result<()>> {
     let mut arguments = std::env::args_os().skip(1);
     let flag = arguments.next()?;
+    if flag == "--update-authorize" {
+        return Some(elevated_stage(arguments));
+    }
     if flag != "--update-internal-apply" && flag != "--update-internal-recover" {
         #[cfg(feature = "update-test")]
         if flag == "--update-fixture-install" {
@@ -254,11 +361,20 @@ pub(in crate::desktop) fn dispatch() -> Option<Result<()>> {
             }
             _ => return Err(io::Error::other("更新助手的 Windows 权限不匹配。").into()),
         };
+        let ack = arguments
+            .next()
+            .map(|arg| uuid::Uuid::parse_str(&arg.to_string_lossy()))
+            .transpose()
+            .map_err(io::Error::other)?;
         if arguments.next().is_some() || !data.is_absolute() {
             return Err(unsupported_path().into());
         }
         let layout = Layout::for_runner(&std::env::current_exe()?)?;
-        layout.trusted(fixture)?;
+        let _guard = layout.trusted(fixture)?;
+        if let Some(id) = ack {
+            let marker = layout.scratch.join(format!("pinned-{id}"));
+            File::create_new(marker)?.write_all(std::process::id().to_string().as_bytes())?;
+        }
         run_helper(layout, pid, &data, version.as_ref(), fixture)
     })())
 }
@@ -342,6 +458,7 @@ fn replace_and_probe(layout: &Layout, data: &Path, version: &Version, fixture: b
         previous_sha256: hash(&backup)?,
         next_sha256: hex::encode(Sha256::digest(&package.executable)),
         handoff: Some(handoff),
+        runner_ack: true,
     };
     write_json(&layout.scratch.join(JOURNAL), &transaction)?;
     let payload = layout.scratch.join(PAYLOAD);
@@ -534,6 +651,16 @@ fn wait_for_probe(child: &mut Child) -> io::Result<ExitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an existing protected SwitchEnv.exe installation"]
+    fn verify_installed_update_path_without_mutating_it() {
+        let path = PathBuf::from(std::env::var_os("SWITCHENV_TEST_INSTALL_EXE").unwrap());
+        let layout = Layout::for_application(&path).unwrap();
+        let _guard = layout.trusted(false).unwrap();
+        check_data(&path.parent().unwrap().join("data")).unwrap();
+        assert!(!layout.scratch.join(JOURNAL).exists());
+    }
 
     #[test]
     fn idle_updater_folder_does_not_block_an_ordinary_portable_launch() {

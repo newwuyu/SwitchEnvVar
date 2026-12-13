@@ -86,6 +86,13 @@ impl UpdateCheck {
                             } else {
                                 MANUAL_COOLDOWN
                             };
+                        // Keep the REST retry deadline even if the signed release
+                        // files are available through GitHub's public download URL.
+                        if matches!(cached, Status::RateLimited(_))
+                            && let Ok(status) = github::latest_signed_release()
+                        {
+                            cached = status;
+                        }
                     }
                     if completed.send(cached.clone()).is_err() {
                         break;
@@ -220,7 +227,11 @@ impl UpdateCheck {
                     self.result = Some("已取消更新。".into());
                 }
             } else {
-                ui.text("安装更新后将重启 SwitchEnvVar。");
+                ui.text(if super::native::is_elevated() {
+                    "安装更新后将重启 SwitchEnvVar。"
+                } else {
+                    "下载验证后将请求管理员确认。取消后可继续使用当前版本。"
+                });
                 if ui.button("下载并安装").clicked() {
                     match data.map(install::preflight).transpose() {
                         Ok(_) => self.start_download(version.clone()),
