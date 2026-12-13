@@ -11,8 +11,8 @@ use cpui::Waker;
 #[cfg(feature = "windows-integration")]
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_ABANDONED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WPARAM,
 };
 #[cfg(feature = "windows-integration")]
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -31,14 +31,15 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::MF_CHECKED;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, EnumThreadWindows, GWLP_USERDATA, GetClassNameW, GetCursorPos,
-    GetWindowLongPtrW, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic, IsWindowVisible,
+    DestroyWindow, EnumThreadWindows, FindWindowExW, GA_ROOT, GWLP_USERDATA, GetAncestor,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic, IsWindowVisible,
     LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
     SIZE_MINIMIZED, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WNDCLASSW,
-    WS_EX_TOOLWINDOW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_NOANIMATION, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
+    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETICON,
+    WM_SIZE, WNDCLASSW, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 #[cfg(feature = "windows-integration")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, MSGFLT_ALLOW};
@@ -508,39 +509,92 @@ unsafe extern "system" fn find_visible_menu(window: HWND, output: LPARAM) -> i32
     1
 }
 
-fn raise_visible_tray_menu(ui_thread: u32, dismissed: mpsc::Receiver<()>) {
-    for delay_ms in [60, 20, 20, 20, 20] {
-        if !matches!(
-            dismissed.recv_timeout(Duration::from_millis(delay_ms)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            return;
-        }
-        let mut popup: HWND = null_mut();
-        unsafe {
-            EnumThreadWindows(
-                ui_thread,
-                Some(find_visible_menu),
-                (&mut popup as *mut HWND) as LPARAM,
-            );
-        }
-        if popup.is_null() {
-            continue;
-        }
-        if matches!(dismissed.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-            unsafe {
-                SetWindowPos(
-                    popup,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
+fn shell_covers_menu(popup: HWND, classes: &[Vec<u16>]) -> bool {
+    let mut menu: RECT = unsafe { zeroed() };
+    if unsafe { GetWindowRect(popup, &mut menu) } == 0 {
+        return false;
+    }
+    for class in classes {
+        let mut shell = null_mut();
+        loop {
+            shell = unsafe { FindWindowExW(null_mut(), shell, class.as_ptr(), null()) };
+            if shell.is_null() {
+                break;
+            }
+            let mut rect: RECT = unsafe { zeroed() };
+            if unsafe { IsWindowVisible(shell) } == 0
+                || unsafe { GetWindowRect(shell, &mut rect) } == 0
+            {
+                continue;
+            }
+            let left = rect.left.max(menu.left);
+            let right = rect.right.min(menu.right);
+            let top = rect.top.max(menu.top);
+            let bottom = rect.bottom.min(menu.bottom);
+            if left < right && top < bottom {
+                let point = POINT {
+                    x: left + (right - left) / 2,
+                    y: top + (bottom - top) / 2,
+                };
+                if unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) } == shell {
+                    return true;
+                }
             }
         }
-        return;
+    }
+    false
+}
+
+fn maintain_tray_menu_order(ui_thread: u32, dismissed: mpsc::Receiver<()>) {
+    let classes = [
+        "TopLevelWindowForOverflowXamlIsland",
+        "NotifyIconOverflowWindow",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+    ]
+    .map(wide);
+    let mut popup: HWND = null_mut();
+    let mut interval = Duration::from_millis(10);
+    while let Err(mpsc::RecvTimeoutError::Timeout) = dismissed.recv_timeout(interval) {
+        let first = popup.is_null();
+        if first {
+            unsafe {
+                EnumThreadWindows(
+                    ui_thread,
+                    Some(find_visible_menu),
+                    (&mut popup as *mut HWND) as LPARAM,
+                );
+            }
+            if popup.is_null() {
+                continue;
+            }
+            interval = Duration::from_millis(50);
+        }
+        // Explorer can re-order its already-topmost flyout after the initial
+        // popup. Stop following this specific menu when it closes or loses focus.
+        if unsafe { IsWindowVisible(popup) } == 0
+            || unsafe { GetWindowThreadProcessId(popup, null_mut()) } != ui_thread
+            || unsafe { GetWindowThreadProcessId(GetForegroundWindow(), null_mut()) } != ui_thread
+        {
+            return;
+        }
+        if !first && !shell_covers_menu(popup, &classes) {
+            continue;
+        }
+        if !matches!(dismissed.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        unsafe {
+            SetWindowPos(
+                popup,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
     }
 }
 
@@ -617,16 +671,15 @@ impl TrayState {
                 cursor.y = (position >> 16) as i16 as i32;
             }
             SetForegroundWindow(window);
-            // Explorer can raise its overflow panel while opening the menu. TrackPopupMenu
-            // blocks this thread, so a short-lived worker raises the visible popup afterwards.
+            // TrackPopupMenu runs a native modal loop until the menu is dismissed.
             let (dismissed, wait_for_dismissal) = mpsc::channel();
             let ui_thread = GetCurrentThreadId();
             let _ = thread::Builder::new()
                 .name("tray-menu-order".into())
-                .spawn(move || raise_visible_tray_menu(ui_thread, wait_for_dismissal));
+                .spawn(move || maintain_tray_menu_order(ui_thread, wait_for_dismissal));
             let selected = TrackPopupMenu(
                 menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_NOANIMATION,
                 cursor.x,
                 cursor.y,
                 0,

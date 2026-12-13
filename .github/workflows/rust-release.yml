@@ -1,8 +1,11 @@
-name: Windows x64 Rust release
+name: Windows x64 checks and release
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
+    branches: [main]
     tags:
       - 'v*'
 
@@ -19,21 +22,34 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Lint the Windows application and test fixtures
+        run: cargo clippy --locked --features update-test --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+      - name: Lint the standalone preview
+        run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
       - name: Test Windows x64
         run: cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --all-targets
+      - name: Test private file ACLs on Windows
+        run: cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --lib safety_private_files -- --ignored
+      - name: Verify C# and Rust storage compatibility
+        shell: pwsh
+        run: ./test-rust-store-compat.ps1
       - name: Build portable package
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
           ./package-rust-release.ps1 -Tag $tag
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
           name: windows-x64-portable
           path: dist/SwitchEnvVar-*-windows-x64-portable.zip
           if-no-files-found: error
 
   draft:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: package
     runs-on: ubuntu-24.04
     permissions:

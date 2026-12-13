@@ -21,6 +21,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use workspace::Workspace;
 
 const PREVIEW_TITLE: &str = "SwitchEnvVar · CPUI 预览";
+#[cfg(not(feature = "update-test"))]
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(feature = "update-test")]
+const VERSION: &str = match option_env!("SWITCHENV_UPDATE_TEST_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 struct Desktop {
     listener: Option<Listener>,
