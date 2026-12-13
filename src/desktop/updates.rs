@@ -21,13 +21,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BSTR, Interface};
 
-#[cfg(not(feature = "update-test"))]
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-#[cfg(feature = "update-test")]
-const VERSION: &str = match option_env!("SWITCHENV_UPDATE_TEST_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+use super::VERSION;
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MANUAL_COOLDOWN: Duration = Duration::from_secs(30);

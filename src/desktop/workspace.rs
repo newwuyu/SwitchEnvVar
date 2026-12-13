@@ -294,7 +294,7 @@ impl Workspace {
                         .justify_between()
                         .children(|ui| {
                             ui.heading("SwitchEnvVar");
-                            ui.text(concat!("v", env!("CARGO_PKG_VERSION")))
+                            ui.text(format_args!("v{}", super::VERSION))
                                 .text_sm()
                                 .muted();
                         });

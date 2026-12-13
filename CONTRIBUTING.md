@@ -2,6 +2,19 @@
 
 报告问题时，请说明 SwitchEnvVar 版本、Windows 版本和复现步骤。涉及变量写入、移动或配置组切换时，请提供使用模拟变量的例子，并说明期望结果和实际结果。请检查截图、日志和导出的配置，移除其中的凭据和本机路径。
 
-提交代码前，在 Windows 上运行 `.\build.ps1` 和 `.\test.ps1`。托盘唤回相关的修改可运行 `.\test-reopen.ps1`。运行 `.\build\SwitchEnv.exe --demo` 可在模拟环境中验证界面。
+Windows x64 开发使用稳定版 Rust 和 MSVC。提交前请运行以下检查。
+
+```powershell
+cargo fmt --all --check
+cargo clippy --locked --features update-test --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --all-targets
+cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --lib safety_private_files -- --ignored
+.\test-rust-store-compat.ps1
+```
+
+文件权限检查使用随机临时目录，需要 Windows 文件系统支持修改访问规则。发布前在可交互的 Windows 桌面用普通用户令牌执行 `.\test-rust-updater.ps1`，需要 PowerShell 7 和 OpenSSL 3，测试会创建并清理独立的登录任务。构建 `switchenv-preview` 后，运行 `.\test-cpui-preview.ps1 -CheckOverflow -MenuTrials 10` 检查每次首次右键的菜单位置、面板可见性和窗口唤回。添加 `-RestackOverflow` 可模拟面板在菜单出现后再次置顶。使用自定义构建目录时通过 `-Executable` 指定预览程序。
+
+原 C# 版本仍可使用 `.\build.ps1` 和 `.\test.ps1` 验证，托盘唤回测试为 `.\test-reopen.ps1`。
 
 如果改动涉及变量状态，请在描述中说明对用户变量和系统变量的影响，以及如何恢复原值。开发和验证细节见[开发指南](docs/development.md)。

@@ -18,8 +18,12 @@ $exe = Join-Path $install 'SwitchEnv.exe'
 $scratch = Join-Path $install '.switchenv-update'
 $result = Join-Path $scratch 'result.txt'
 $report = Join-Path $root 'acceptance.jsonl'
-$tagA = '0.3.0-update-test.1'
-$tagB = '0.3.0-update-test.2'
+$metadata = & cargo metadata --locked --no-deps --format-version 1 --manifest-path (Join-Path $repo 'Cargo.toml')
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the test version from Cargo metadata.' }
+$version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'switchenvvar').version
+if ($version -notmatch '^(\d+\.\d+\.\d+)') { throw 'The test version is not a semantic version.' }
+$tagA = $Matches[1] + '-update-test.1'
+$tagB = $Matches[1] + '-update-test.2'
 $task = 'SwitchEnv.UpdateFixture.' + [Guid]::NewGuid().ToString('N')
 $key = Join-Path $root 'test-key.pem'
 $public = Join-Path $root 'test-public.der'
@@ -165,17 +169,27 @@ try {
         Start-Update 1
         Verify-Preserved $oldHash
         Record 'partial-download' 'A truncated executable was rejected before replacement.'
-        $expectedBytes[511] = $expectedBytes[511] -bxor 1
-        [IO.File]::WriteAllBytes($candidate, $expectedBytes)
+        $corrupt = [byte[]]$expectedBytes.Clone()
+        $corrupt[511] = $corrupt[511] -bxor 1
+        [IO.File]::WriteAllBytes($candidate, $corrupt)
         Start-Update 1
         Verify-Preserved $oldHash
         Record 'invalid-digest' 'A modified executable was rejected with its original signed manifest.'
     } finally {
-        if ($expectedBytes.Length -gt 511 -and (Hashed $candidate) -ne $newHash) {
-            Copy-Item -LiteralPath (Join-Path $target 'x86_64-pc-windows-msvc/debug/SwitchEnv.exe') -Destination $candidate -Force
-        }
+        [IO.File]::WriteAllBytes($candidate, $expectedBytes)
     }
     if ((Hashed $candidate) -ne $newHash) { throw 'Could not restore the signed test candidate.' }
+
+    $pending = Join-Path $data 'pending.json'
+    $null = New-Item -ItemType File -Path $pending
+    try {
+        Start-Update 1
+        Verify-Preserved $oldHash
+        if (!(Test-Path -LiteralPath $pending)) { throw 'Pending transaction marker removed.' }
+        Record 'pending-transaction' 'The application refused to replace a binary during an unfinished transaction.'
+    } finally {
+        Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue
+    }
 
     $reject = Join-Path $data 'reject-update-probe'
     New-Item -ItemType File -Path $reject | Out-Null

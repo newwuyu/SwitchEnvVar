@@ -91,10 +91,10 @@ cargo build --locked --features windows-integration --target x86_64-pc-windows-m
 
 Rust 正式程序启动后在后台检查 GitHub Releases，首次检查延迟约 15 至 45 秒，成功后每 24 小时检查一次。网络异常时后台一小时后再检查。GitHub 限流时使用响应给出的重试时间。主窗口的「使用帮助」显示当前版本，可以手动检查和打开对应的 GitHub 发布页。只提示比当前版本新的已发布正式版，且该版本须上传匹配的 Windows x64 便携包。
 
-在 PowerShell 执行 `./package-rust-release.ps1`，会生成 `dist/SwitchEnvVar-<版本>-windows-x64-portable.zip`，包含 `SwitchEnv.exe` 和许可证。推送与 Cargo 版本一致的 `v<版本>` 标签后，GitHub Actions 编译测试并创建带 SHA-256 的发布草稿。手动运行工作流可单独验证打包。发布阶段沿用原目录替换方式。[打包脚本](../package-rust-release.ps1) · [发布工作流](../.github/workflows/rust-release.yml)
+在 PowerShell 执行 `./package-rust-release.ps1`，会生成 `dist/SwitchEnvVar-<版本>-windows-x64-portable.zip`，包含 `SwitchEnv.exe` 和许可证。GitHub Actions 会在主分支与合并请求上执行常规检查、Windows 文件权限验证和跨语言存储兼容测试。推送与 Cargo 版本一致的 `v<版本>` 标签后会额外打包并创建签名草稿。手动运行分支工作流可以验证打包，手动选择版本标签则会进入草稿流程。[打包脚本](../package-rust-release.ps1) · [发布工作流](../.github/workflows/rust-release.yml)
 
 发布者在 GitHub 仓库变量 `SWITCHENV_UPDATE_PUBLIC_KEY` 中配置 Ed25519 公钥的 32 字节小写十六进制值，并在 Actions 密钥 `SWITCHENV_UPDATE_SIGNING_KEY` 中配置对应的 PEM 私钥。构建只接收公钥。稳定版发布任务用私钥签署清单，附上清单、签名和从便携包取出的 `SwitchEnv.exe`。客户端发现三项附件后显示「下载并安装」，在替换前校验清单签名、目标平台、大小、版本和 EXE 的 SHA-256。已有客户端只信任其构建时内置的发布公钥。
 
-更新由本地助手在原目录进行。程序退出后助手备份旧 EXE，替换同一路径并启动新版做配置读取和托盘注册检查。检查失败时恢复旧程序。更新过程中断时，下次启动会从事务记录恢复旧版本。遇到待恢复的环境变量事务时先处理该事务。自动更新适用于目录和程序均受管理员权限保护的安装。覆盖及回退均保留现有数据目录和登录任务。
+更新由本地助手在原目录进行。程序退出后助手备份旧 EXE，替换同一路径并启动新版做配置读取和托盘注册检查。新版正常进程确认托盘已就绪后，助手才会清理更新事务。检查失败或正常进程在确认前退出时恢复旧程序。更新过程中断时，下次启动从事务记录恢复旧版本。遇到待恢复的环境变量事务时先处理该事务。自动更新适用于目录和程序均受管理员权限保护的安装。覆盖及回退均保留现有数据目录和登录任务。
 
 `test-rust-updater.ps1` 在普通用户令牌下构建两个 Windows x64 测试版本，用一次性密钥签名。测试使用合成配置和专用 Windows 登录任务，核对签名拒绝、覆盖、启动失败回退和中断恢复，并按需启动登录任务。测试使用普通权限任务，实际 Windows 注销和重新登录属于另一次验收。[两版验收脚本](../test-rust-updater.ps1)

@@ -1,9 +1,12 @@
 param(
     [string]$Executable = (Join-Path $PSScriptRoot 'target\x86_64-pc-windows-msvc\debug\switchenv-preview.exe'),
-    [switch]$CheckOverflow
+    [switch]$CheckOverflow,
+    [switch]$RestackOverflow,
+    [ValidateRange(1, 30)][int]$MenuTrials = 1
 )
 
 $ErrorActionPreference = 'Stop'
+if ($RestackOverflow -and !$CheckOverflow) { throw 'Restacking requires -CheckOverflow.' }
 $source = (Resolve-Path -LiteralPath $Executable).Path
 $testDirectory = Join-Path $PSScriptRoot ('test-results\cpui-preview\' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testDirectory | Out-Null
@@ -26,6 +29,8 @@ namespace SwitchEnvPreviewTest {
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point point);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll", EntryPoint = "FindWindowW", CharSet = CharSet.Unicode)] private static extern IntPtr FindShellWindow(string windowClass, string title);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
@@ -49,8 +54,30 @@ namespace SwitchEnvPreviewTest {
             public override string ToString() { return string.Format("{0},{1},{2},{3}", Left, Top, Right, Bottom); }
         }
         public sealed class MenuPlacement {
-            public bool Topmost, OverlapsBackdrop, OwnsOverlap;
+            public bool Topmost, OverlapsBackdrop, OwnsOverlap, AtClick;
             public string Coordinates, MenuBounds;
+            public IntPtr MenuWindow;
+        }
+        public static Point LastClick { get; private set; }
+        public static bool RestackOpenPanel(IntPtr panel) {
+            // Reproduce Explorer refreshing the Z order after the menu is already open.
+            // Only reorder an existing topmost flyout. Never change its style or geometry.
+            if (panel == IntPtr.Zero || panel != VisibleOverflowPanel() ||
+                (GetWindowLongPtr(panel, -20).ToInt64() & 8) == 0) return false;
+            return SetWindowPos(panel, new IntPtr(-1), 0, 0, 0, 0, 0x0213);
+        }
+        public static string DesktopSample(uint processId, IntPtr panel) {
+            var foreground = GetForegroundWindow();
+            uint foregroundPid;
+            GetWindowThreadProcessId(foreground, out foregroundPid);
+            var name = new StringBuilder(128);
+            GetClassName(foreground, name, name.Capacity);
+            Point cursor;
+            GetCursorPos(out cursor);
+            var menu = MeasureMenuAgainst(processId, panel, "panel");
+            return String.Format("panel={0}/{1} fg={2}/{3} cursor={4},{5} {6}", panel,
+                IsWindowVisible(panel), name, foregroundPid == processId ? "app" : "other", cursor.X, cursor.Y,
+                menu == null ? "no menu" : menu.Coordinates);
         }
         [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref IconId id, out Rect rect);
 
@@ -112,9 +139,18 @@ namespace SwitchEnvPreviewTest {
         public static bool RightClickOverflowIcon(IntPtr hwnd, IntPtr panel) {
             var id = new IconId { Size = (uint)Marshal.SizeOf(typeof(IconId)), Window = hwnd, Id = 1 };
             Rect rect;
-            if (Shell_NotifyIconGetRect(ref id, out rect) != 0) return false;
+            if (panel == IntPtr.Zero || !IsWindowVisible(panel) || Shell_NotifyIconGetRect(ref id, out rect) != 0) return false;
             var point = new Point { X = (rect.Left + rect.Right) / 2, Y = (rect.Top + rect.Bottom) / 2 };
             if (GetAncestor(WindowFromPoint(point), 2) != panel || !SetCursorPos(point.X, point.Y)) return false;
+            // During the flyout animation, Explorer can still move the icon after
+            // supplying its first screen rectangle. Verify the same target again.
+            System.Threading.Thread.Sleep(100);
+            Point cursor;
+            if (!GetCursorPos(out cursor) || cursor.X != point.X || cursor.Y != point.Y ||
+                Shell_NotifyIconGetRect(ref id, out rect) != 0 ||
+                (rect.Left + rect.Right) / 2 != point.X || (rect.Top + rect.Bottom) / 2 != point.Y ||
+                GetAncestor(WindowFromPoint(point), 2) != panel) return false;
+            LastClick = point;
             mouse_event(8, 0, 0, 0, UIntPtr.Zero);
             mouse_event(16, 0, 0, 0, UIntPtr.Zero);
             return true;
@@ -142,22 +178,31 @@ namespace SwitchEnvPreviewTest {
             var overlaps = right > left && bottom > top;
             var hit = IntPtr.Zero;
             var ownsOverlap = overlaps;
+            var misses = new StringBuilder();
             if (overlaps) {
                 foreach (var x in new[]{2,5,8}) foreach (var y in new[]{2,5,8}) {
                     hit = WindowFromPoint(new Point {
                         X = left + (right - left) * x / 10,
                         Y = top + (bottom - top) * y / 10,
                     });
-                    if (hit != window && GetAncestor(hit, 2) != window) ownsOverlap = false;
+                    if (hit != window && GetAncestor(hit, 2) != window) {
+                        ownsOverlap = false;
+                        var name = new StringBuilder(128);
+                        GetClassName(GetAncestor(hit, 2), name, name.Capacity);
+                        misses.AppendFormat(" ({0},{1})={2}", x, y, name);
+                    }
                 }
             }
             return new MenuPlacement {
+                MenuWindow = window,
+                AtClick = LastClick.X >= rect.Left && LastClick.X <= rect.Right &&
+                    (LastClick.Y == rect.Top || LastClick.Y == rect.Bottom),
                 Topmost = (GetWindowLongPtr(window, -20).ToInt64() & 0x8) != 0,
                 OverlapsBackdrop = overlaps,
                 OwnsOverlap = ownsOverlap,
                 MenuBounds = rect.ToString(),
                 Coordinates = "menu=" + rect + "; " + label + "=" + bar + "; menu window=" + window
-                    + "; menu owner=" + GetWindow(window, 4) + "; overlap hit=" + hit,
+                    + "; menu owner=" + GetWindow(window, 4) + "; overlap hit=" + hit + "; misses=" + misses,
             };
         }
     }
@@ -195,47 +240,81 @@ function Assert-ReopensOriginal {
     $handle
 }
 
+function Get-OverflowToggle {
+    $bar = [Windows.Automation.AutomationElement]::FromHandle([SwitchEnvPreviewTest.Native]::Taskbar())
+    foreach ($button in $bar.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
+        if ($button.Current.Name -notin '显示隐藏的图标','Show hidden icons') { continue }
+        $invoke = $null
+        if ($button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+            return $invoke
+        }
+        Write-Verbose "Skipping non-invokable element $($button.Current.ControlType.ProgrammaticName) $($button.Current.ClassName)"
+    }
+    throw 'Could not find an invokable Windows 11 hidden-icons button.'
+}
+
 function Assert-OverflowMenu([uint32]$ProcessId, [IntPtr]$Callback) {
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
-    $bar = [Windows.Automation.AutomationElement]::FromHandle([SwitchEnvPreviewTest.Native]::Taskbar())
-    $button = $bar.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
-        Where-Object { $_.Current.Name -in '显示隐藏的图标','Show hidden icons' } | Select-Object -First 1
-    if (!$button) { throw 'Could not find the Windows 11 hidden-icons button.' }
-    $toggle = $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
     $openedPanel = [SwitchEnvPreviewTest.Native]::VisibleOverflowPanel() -eq [IntPtr]::Zero
     $cursor = New-Object SwitchEnvPreviewTest.Native+Point
     $hasCursor = [SwitchEnvPreviewTest.Native]::GetCursorPos([ref]$cursor)
     try {
-        if ($openedPanel) { $toggle.Invoke() }
+        if ($openedPanel) { (Get-OverflowToggle).Invoke() }
         Wait-Until { [SwitchEnvPreviewTest.Native]::VisibleOverflowPanel() -ne [IntPtr]::Zero } 'The hidden-icons panel did not appear.'
-        $panel = [SwitchEnvPreviewTest.Native]::VisibleOverflowPanel()
-        $first = $null
-        for ($attempt = 0; $attempt -lt 2; $attempt++) {
-            Wait-Until { [SwitchEnvPreviewTest.Native]::RightClickOverflowIcon($Callback,$panel) } 'The SwitchEnvVar icon was not clickable in the hidden-icons panel.'
-            $timer = [Diagnostics.Stopwatch]::StartNew()
-            do {
-                $first = [SwitchEnvPreviewTest.Native]::VisibleMenuPlacement($ProcessId)
-                if ($first) { break }
-                Start-Sleep -Milliseconds 40
-            } while ($timer.ElapsedMilliseconds -lt 1400)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $panel = [SwitchEnvPreviewTest.Native]::VisibleOverflowPanel()
+            $clicked = [SwitchEnvPreviewTest.Native]::RightClickOverflowIcon($Callback,$panel)
+            if ($clicked) { break }
+            Start-Sleep -Milliseconds 60
+        } while ($timer.ElapsedMilliseconds -lt 6000)
+        if (!$clicked) {
+            if ($panel -eq [IntPtr]::Zero) { throw 'The hidden-icons panel closed before the test could click the icon.' }
+            throw 'Explorer did not report a stable, clickable SwitchEnvVar icon inside the visible hidden-icons panel.'
+        }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $first = [SwitchEnvPreviewTest.Native]::VisibleMenuPlacement($ProcessId)
             if ($first) { break }
+            Start-Sleep -Milliseconds 20
+        } while ($timer.ElapsedMilliseconds -lt 1400)
+        if (!$first) { throw 'No native menu opened on the first right-click.' }
+        $click = [SwitchEnvPreviewTest.Native]::LastClick
+        $trace = [Collections.Generic.List[string]]::new()
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($ms in 0,80,160,300,500) {
+            $remaining = $ms - $timer.ElapsedMilliseconds
+            if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
+            if ($RestackOverflow -and $ms -eq 160) {
+                if (![SwitchEnvPreviewTest.Native]::RestackOpenPanel($panel)) {
+                    throw 'Could not exercise the late overflow restack on this Explorer instance.'
+                }
+            }
+            $sample = [SwitchEnvPreviewTest.Native]::VisibleOverflowMenuPlacement($ProcessId,$panel)
+            if ($VerbosePreference -eq 'Continue' -or !$sample -or !$sample.OwnsOverlap) {
+                $trace.Add("$($timer.ElapsedMilliseconds)ms " + [SwitchEnvPreviewTest.Native]::DesktopSample($ProcessId,$panel))
+            }
+            if (!$sample -or !$sample.AtClick -or $sample.MenuBounds -ne $first.MenuBounds -or $sample.MenuWindow -ne $first.MenuWindow) {
+                throw ("The popup moved or the popup/panel closed. click=$($click.X),$($click.Y) first=$($first.MenuBounds) last=$($sample.MenuBounds) " + ($trace -join ' | '))
+            }
+            if ($ms -ge 80 -and !($RestackOverflow -and $ms -eq 160) -and (!$sample.Topmost -or !$sample.OwnsOverlap)) {
+                throw ("The popup did not own all nine overlap points at $ms ms. " + $sample.Coordinates)
+            }
         }
-        if (!$first) { throw 'SwitchEnvVar did not open a native menu after two right-click attempts on its hidden icon.' }
-        Start-Sleep -Milliseconds 160
-        $last = [SwitchEnvPreviewTest.Native]::VisibleOverflowMenuPlacement($ProcessId,$panel)
-        if (!$last) { throw 'The menu appeared, but the menu or the hidden-icons panel closed before verification.' }
-        if (!$last.OverlapsBackdrop -or !$last.Topmost -or !$last.OwnsOverlap -or $first.MenuBounds -ne $last.MenuBounds) {
-            throw ('The tray menu must cover the still-visible hidden-icons panel without moving. ' + $last.Coordinates)
-        }
-        Write-Output ('PASS the menu stays in place above the hidden-icons panel. ' + $last.Coordinates)
+        Write-Verbose ($trace -join ' | ')
+        Write-Output ('PASS the menu stays in place above the hidden-icons panel. ' + $sample.Coordinates)
     } finally {
-        $null = [SwitchEnvPreviewTest.Native]::PostMessage($Callback,0x1f,[UIntPtr]::Zero,[IntPtr]::Zero)
-        if ($openedPanel -and [SwitchEnvPreviewTest.Native]::VisibleOverflowPanel() -ne [IntPtr]::Zero) {
-            try { $toggle.Invoke() } catch { Write-Warning 'The test could not dismiss the hidden-icons panel.' }
+        try {
+            $null = [SwitchEnvPreviewTest.Native]::PostMessage($Callback,0x1f,[UIntPtr]::Zero,[IntPtr]::Zero)
+            Wait-Until { ![SwitchEnvPreviewTest.Native]::VisibleMenuPlacement($ProcessId) } 'The overflow menu did not close.'
+            if ($openedPanel -and [SwitchEnvPreviewTest.Native]::VisibleOverflowPanel() -ne [IntPtr]::Zero) {
+                (Get-OverflowToggle).Invoke()
+                Wait-Until { [SwitchEnvPreviewTest.Native]::VisibleOverflowPanel() -eq [IntPtr]::Zero } 'The hidden-icons panel did not close.'
+            }
+        } finally {
+            if ($hasCursor) { $null = [SwitchEnvPreviewTest.Native]::SetCursorPos($cursor.X,$cursor.Y) }
         }
-        if ($hasCursor) { $null = [SwitchEnvPreviewTest.Native]::SetCursorPos($cursor.X,$cursor.Y) }
     }
-    Wait-Until { ![SwitchEnvPreviewTest.Native]::VisibleMenuPlacement($ProcessId) } 'The overflow menu did not close.'
 }
 
 try {
@@ -252,7 +331,11 @@ try {
     }
 
     if ($CheckOverflow) {
-        Assert-OverflowMenu $primary.Id $callback
+        foreach ($trial in 1..$MenuTrials) {
+            Write-Output "Tray menu $trial of $MenuTrials"
+            Assert-OverflowMenu $primary.Id $callback
+            if ($trial -lt $MenuTrials) { Start-Sleep -Milliseconds 400 }
+        }
     } else {
         $cursor = New-Object SwitchEnvPreviewTest.Native+Point
         $hasCursor = [SwitchEnvPreviewTest.Native]::GetCursorPos([ref]$cursor)
@@ -304,7 +387,7 @@ try {
     } 'The temporary preview executable was not released after exit.'
     $demoDirectory = Join-Path $testDirectory 'demo-data'
     if (Test-Path -LiteralPath $demoDirectory) {
-        foreach ($name in @('state.json','mock-environment.json')) {
+        foreach ($name in @('state.json','mock-environment.json','.switchenv.lock')) {
             Remove-Item -LiteralPath (Join-Path $demoDirectory $name) -ErrorAction SilentlyContinue
         }
         if (!(Get-ChildItem -LiteralPath $demoDirectory -Force)) { Remove-Item -LiteralPath $demoDirectory }

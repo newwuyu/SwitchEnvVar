@@ -143,7 +143,7 @@ fn help_checks_for_updates_and_surfaces_a_release_without_opening_it() {
     let mut harness = Harness::new();
     harness.target = Offscreen::new(880., 480., 1.).unwrap();
     harness.frame();
-    assert!(harness.displays(concat!("v", env!("CARGO_PKG_VERSION"))));
+    assert!(harness.displays(&format!("v{}", crate::desktop::VERSION)));
     harness.button("使用帮助");
     harness.frame();
     assert!(!harness.has_control(Role::Button, "检查更新"));

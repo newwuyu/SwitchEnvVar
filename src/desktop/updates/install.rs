@@ -530,3 +530,24 @@ fn wait_for_probe(child: &mut Child) -> io::Result<ExitStatus> {
         Err(io::Error::other("新版启动检查超时。"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_updater_folder_does_not_block_an_ordinary_portable_launch() {
+        let root = std::env::temp_dir().join(format!("switchenv-idle-{}", uuid::Uuid::new_v4()));
+        let scratch = root.join(DIRECTORY);
+        fs::create_dir_all(&scratch).unwrap();
+        let application = root.join(APPLICATION);
+        let data = root.join("data");
+        assert!(!check_interrupted(&application, &data, false).unwrap());
+        let layout = Layout::for_application(&application).unwrap();
+        let active = layout.lock().unwrap();
+        assert!(check_interrupted(&application, &data, false).unwrap());
+        drop(active);
+        assert!(!check_interrupted(&application, &data, false).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
