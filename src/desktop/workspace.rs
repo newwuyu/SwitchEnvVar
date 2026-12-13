@@ -13,6 +13,7 @@ use crate::domain::{
 
 mod editors;
 mod operations;
+mod preview;
 #[cfg(test)]
 mod tests;
 use editors::{EntryEditor, PROFILE_EDITOR, ProfileEditor, VARIABLE_EDITOR};
@@ -245,7 +246,10 @@ impl Workspace {
         if self.busy() {
             ui.column().fill().p(24).gap(12).children(|ui| {
                 ui.heading("SwitchEnvVar");
-                ui.text("正在核对并应用修改…");
+                ui.row().gap(10).items_center().children(|ui| {
+                    ui.spinner();
+                    ui.text("正在核对并应用修改…");
+                });
             });
             return;
         }
@@ -273,40 +277,67 @@ impl Workspace {
         } else {
             None
         };
+        let (width, height) = ui.window_size();
+        let compact = width < 1020. || height < 580.;
         ui.row().fill().children(|ui| {
             ui.column()
-                .w(225)
+                .w(if compact { 210 } else { 230 })
                 .h_fill()
-                .bg_muted()
-                .p(16)
-                .gap(10)
+                .bg_surface()
+                .bordered()
+                .p(if compact { 12 } else { 16 })
+                .gap(if compact { 5 } else { 9 })
                 .children(|ui| {
-                    ui.heading("SwitchEnvVar");
-                    if self.session.demo {
-                        ui.text("模拟环境").muted();
-                    }
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.heading("SwitchEnvVar");
+                            ui.text(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .text_sm()
+                                .muted();
+                        });
                     ui.sidebar_item(&mut self.page, Page::Local, "本机环境");
                     ui.separator();
-                    ui.text("配置组").muted();
+                    let active: Vec<_> = self.session.state.active_profile_ids().collect();
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("配置组").font_semibold();
+                            ui.text(format_args!("已启用 {} 组", active.len()))
+                                .text_sm()
+                                .muted();
+                        });
                     ui.text_input(&mut self.profile_search)
                         .placeholder("搜索配置组…")
                         .aria_label("搜索配置组")
                         .w_fill();
                     let query = self.profile_search.trim().to_lowercase();
-                    let active: Vec<_> = self.session.state.active_profile_ids().collect();
                     ui.scroll().w_fill().h_fill().children(|ui| {
-                        ui.column().w_fill().gap(6).children(|ui| {
+                        ui.column().w_fill().gap(3).children(|ui| {
                             for profile in self.session.state.profiles.iter().filter(|profile| {
                                 query.is_empty() || profile.name.to_lowercase().contains(&query)
                             }) {
                                 ui.key(&profile.id, |ui| {
                                     ui.row().w_fill().items_center().gap(3).children(|ui| {
-                                        ui.sidebar_item(
-                                            &mut self.page,
-                                            Page::Profile(profile.id.clone()),
-                                            &profile.name,
-                                        );
-                                        let mut enabled = active.contains(&profile.id.as_str());
+                                        let priority =
+                                            active.iter().position(|id| **id == profile.id);
+                                        let item = ui
+                                            .sidebar_item(
+                                                &mut self.page,
+                                                Page::Profile(profile.id.clone()),
+                                                &profile.name,
+                                            )
+                                            .tooltip(&profile.name);
+                                        if let Some(index) = priority {
+                                            item.badge(format_args!("#{}", index + 1)).response();
+                                        } else {
+                                            item.response();
+                                        }
+                                        let mut enabled = priority.is_some();
                                         let verb = if enabled { "停用" } else { "启用" };
                                         if ui
                                             .checkbox(&mut enabled, "")
@@ -344,32 +375,28 @@ impl Workspace {
                     }
                     ui.separator();
                     self.startup_control(ui);
-                    if ui
-                        .button(if self.session.demo {
-                            "演示环境"
-                        } else {
-                            "已使用管理员权限"
-                        })
-                        .ghost()
-                        .clicked()
-                    {
-                        self.status = if self.session.demo {
-                            "演示模式不需要提权"
-                        } else {
-                            "已经使用管理员权限"
-                        }
-                        .into();
-                    }
+                    ui.text(if self.session.demo {
+                        "模拟环境"
+                    } else {
+                        "已使用管理员权限"
+                    })
+                    .text_sm()
+                    .muted();
                     if ui.button(self.help_label()).ghost().clicked() {
                         ui.open_dialog(HELP);
                     }
                 });
             if self.page != previous_page {
                 self.table.clear_selection();
+                self.status.clear();
             }
-            ui.column().fill().p(22).gap(12).children(|ui| {
-                self.page_content(ui, &mut action, tray_available);
-            });
+            ui.column()
+                .fill()
+                .p(if compact { 14 } else { 22 })
+                .gap(if compact { 8 } else { 12 })
+                .children(|ui| {
+                    self.page_content(ui, &mut action, tray_available);
+                });
         });
         if let Some(action) = action {
             self.dispatch(ui, action, false);
@@ -396,25 +423,27 @@ impl Workspace {
     }
 
     fn help_dialog(&mut self, ui: &mut Ui<'_>) {
+        let help_height = (ui.window_size().1 - 160.).clamp(250., 480.);
         ui.dialog(HELP)
             .title("SwitchEnvVar 使用帮助")
             .children(|ui| {
-                ui.text("配置组可同时启用，后启用的组优先。修改已启用组后，点击「应用配置组更新」。");
-                ui.text(
-                    "本机编辑、启停和移动会先显示变更预览。切换记录可以查看详情和恢复最近一次修改。",
-                );
-                ui.text(
-                    "PATH 可逐项编辑。全选只作用于当前筛选结果。退出程序后，已生效的配置仍然保留。",
-                );
-                ui.text("Ctrl+N 新建配置组 · F5 刷新 · Ctrl+A 全选表格结果");
-                #[cfg(feature = "windows-integration")]
-                if let Some(updates) = &mut self.updates {
-                    ui.separator();
-                    updates.ui(ui, self.update_data.as_deref());
-                }
-                if ui.button("关闭").primary().clicked() {
-                    ui.close_dialog(HELP);
-                }
+                ui.scroll().w_fill().max_h(help_height).children(|ui| {
+                    ui.column().w_fill().gap(10).children(|ui| {
+                        #[cfg(feature = "windows-integration")]
+                        if let Some(updates) = &mut self.updates {
+                            updates.ui(ui, self.update_data.as_deref());
+                            ui.separator();
+                        }
+                        ui.text("多个配置组可以同时启用，编号越大优先级越高。修改已启用的组后，点击「应用配置组更新」。");
+                        ui.text("本机编辑、启停和移动会先预览。切换记录支持查看详情和恢复上次状态。退出后保留已生效的配置。");
+                        ui.text("Ctrl+N 新建配置组 · F5 刷新 · Ctrl+A 全选当前结果");
+                    });
+                });
+                ui.row().w_fill().justify_end().children(|ui| {
+                    if ui.button("关闭").primary().clicked() {
+                        ui.close_dialog(HELP);
+                    }
+                });
             });
     }
 
@@ -468,17 +497,41 @@ impl Workspace {
             .items_center()
             .justify_between()
             .children(|ui| {
-                ui.heading(&title);
+                ui.heading(&title).w_fill().truncate().tooltip(&title);
                 self.page_actions(ui, action);
             });
         if !tray_available {
             ui.text("托盘图标暂不可用，再次运行仍可打开窗口。").muted();
         }
+        let state = &self.session.state;
         if let Page::Profile(id) = &self.page
-            && let Ok(profile) = self.session.state.profile(id)
-            && !profile.note.is_empty()
+            && let Ok(profile) = state.profile(id)
         {
-            ui.text(&profile.note).muted();
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if let Some(index) = state.active_profile_ids().position(|active| active == id) {
+                    ui.badge(format_args!("已启用 · 优先级 {}", index + 1))
+                        .success();
+                    if state.needs_apply(profile) {
+                        ui.badge("有待应用的修改").warning();
+                    }
+                } else {
+                    ui.text("尚未启用").muted();
+                }
+                if !profile.note.is_empty() {
+                    ui.text(&profile.note)
+                        .w_fill()
+                        .truncate()
+                        .muted()
+                        .tooltip(&profile.note);
+                }
+            });
+        }
+        if self.page == Page::Local {
+            let changed = state.external_changes(&self.session.snapshot);
+            if changed > 0 {
+                ui.badge(format_args!("{} 项受管理变量被外部修改", changed))
+                    .warning();
+            }
         }
         if self.session.pending.is_some() {
             ui.row().items_center().gap(8).children(|ui| {
@@ -561,7 +614,25 @@ impl Workspace {
         if !self.status.is_empty() {
             ui.text(&self.status).muted();
         }
-        if let Some(event) = self.table.ui(ui, &rows, allowed) {
+        let empty = match &self.page {
+            Page::Local
+                if matches!(self.owner_filter, OwnershipFilter::Managed)
+                    && self.session.state.active_profile_ids().next().is_none() =>
+            {
+                "启用配置组后，可在这里查看它管理的变量。"
+            }
+            Page::Profile(id)
+                if self
+                    .session
+                    .state
+                    .profile(id)
+                    .is_ok_and(|p| p.entries.is_empty()) =>
+            {
+                "配置组暂无变量，点击「添加变量」开始配置。"
+            }
+            _ => "没有匹配的变量，请调整筛选条件。",
+        };
+        if let Some(event) = self.table.ui(ui, &rows, allowed, empty) {
             match event {
                 TableAction::Edit(scope, name) => self.open_entry_editor(ui, Some((scope, &name))),
                 TableAction::Move => {
@@ -612,9 +683,13 @@ impl Workspace {
                     let enabled = state.active_profile_ids().any(|active| active == id);
                     let can_prioritize =
                         enabled && state.active_profile_ids().last() != Some(id.as_str());
-                    let has_entries = state
-                        .profile(id)
-                        .is_ok_and(|profile| !profile.entries.is_empty());
+                    let applicable = state.profile(id).is_ok_and(|profile| {
+                        if enabled {
+                            state.needs_apply(profile)
+                        } else {
+                            !profile.entries.is_empty()
+                        }
+                    });
                     if enabled && ui.button("停用此组").outline().disabled(!allowed).clicked() {
                         *action = Some(Action::Group(id.clone(), false));
                     }
@@ -625,7 +700,7 @@ impl Workspace {
                             "启用配置组"
                         })
                         .primary()
-                        .disabled(!allowed || !(enabled || has_entries))
+                        .disabled(!allowed || !applicable)
                         .clicked()
                     {
                         *action = Some(Action::Group(id.clone(), true));
@@ -762,16 +837,26 @@ impl Workspace {
             let item = &list[index];
             row.text(&item.time);
             row.text(&item.label);
-            row.text(
-                item.changes.len()
-                    + item.profile_changes.as_ref().map_or(0, Vec::len)
-                    + item.description_changes.as_ref().map_or(0, Vec::len),
-            );
+            let count = item.changes.len()
+                + item.profile_changes.as_ref().map_or(0, Vec::len)
+                + item.description_changes.as_ref().map_or(0, Vec::len);
+            if count == 0
+                && !crate::domain::same_groups(
+                    item.before_groups.as_deref().unwrap_or_default(),
+                    item.after_groups.as_deref().unwrap_or_default(),
+                )
+            {
+                row.text("组状态");
+            } else {
+                row.text(count);
+            }
         });
         if let Some(item) = response.activated().and_then(|i| list.get(i)) {
             let view = Plan {
                 label: item.label.clone(),
                 changes: item.changes.clone(),
+                before_groups: item.before_groups.clone().unwrap_or_default(),
+                next_groups: item.after_groups.clone().unwrap_or_default(),
                 profile_changes: item.profile_changes.clone().unwrap_or_default(),
                 description_changes: item.description_changes.clone().unwrap_or_default(),
                 composition_note: item.composition_note.clone(),
@@ -873,124 +958,6 @@ impl Workspace {
             self.open_preview(ui, plan);
         }
     }
-
-    fn open_preview(&mut self, ui: &mut Ui<'_>, plan: Result<Plan>) {
-        match plan {
-            Ok(plan) if !plan.has_effect() => self.status = "当前配置已生效，无需重复应用。".into(),
-            Ok(plan) => self.show_preview(ui, Preview::Apply(plan)),
-            Err(error) => self.status = error.to_string(),
-        }
-    }
-
-    fn show_preview(&mut self, ui: &mut Ui<'_>, preview: Preview) {
-        self.pending_preview = Some(preview);
-        self.preview_reveal = false;
-        ui.open_dialog(PREVIEW);
-    }
-
-    fn preview_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(preview) = &self.pending_preview else {
-            return;
-        };
-        if !ui.is_dialog_open(PREVIEW) {
-            self.pending_preview = None;
-            return;
-        }
-        let plan = preview.plan();
-        let inspecting = matches!(preview, Preview::Inspect(_));
-        let confirm = ui
-            .dialog(PREVIEW)
-            .title(if inspecting {
-                "切换记录详情"
-            } else {
-                "变更预览"
-            })
-            .children(|ui| {
-                ui.text(&plan.label).font_semibold();
-                ui.text(format_args!(
-                    "本机变量 {} 项 · 组定义 {} 项 · 描述 {} 项",
-                    plan.changes.len(),
-                    plan.profile_changes.len(),
-                    plan.description_changes.len()
-                ))
-                .muted();
-                ui.scroll().w_fill().h(220).children(|ui| {
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        for change in &plan.changes {
-                            ui.text(format_args!(
-                                "{}（{}）",
-                                change.after.name,
-                                scope_name(change.after.scope)
-                            ))
-                            .font_semibold();
-                            ui.text(format_args!(
-                                "{} → {}",
-                                preview_value(&change.before, self.preview_reveal),
-                                preview_value(&change.after, self.preview_reveal)
-                            ))
-                            .muted();
-                        }
-                        for change in &plan.profile_changes {
-                            if let Some(entry) = change.after.as_ref().or(change.before.as_ref()) {
-                                let verb = if change.after.is_some() {
-                                    "保存"
-                                } else {
-                                    "移除"
-                                };
-                                ui.text(format_args!(
-                                    "{} · {verb} {}（{}）",
-                                    change.profile_name,
-                                    entry.name,
-                                    scope_name(entry.scope)
-                                ));
-                                ui.text(format_args!(
-                                    "{} → {}",
-                                    entry_preview(change.before.as_ref(), self.preview_reveal),
-                                    entry_preview(change.after.as_ref(), self.preview_reveal)
-                                ))
-                                .muted();
-                            }
-                        }
-                        for change in &plan.description_changes {
-                            ui.text(format_args!(
-                                "{}（{}）描述 · {} → {}",
-                                change.name,
-                                scope_name(change.scope),
-                                change.before.as_deref().unwrap_or("（无）"),
-                                change.after.as_deref().unwrap_or("（无）")
-                            ))
-                            .muted();
-                        }
-                        if let Some(note) = &plan.composition_note {
-                            ui.text(note).muted();
-                        }
-                    });
-                });
-                ui.checkbox(&mut self.preview_reveal, "显示敏感值");
-                if inspecting {
-                    if ui.button("关闭").outline().clicked() {
-                        ui.close_dialog(PREVIEW);
-                    }
-                    false
-                } else {
-                    dialog_buttons(ui, PREVIEW, "确认应用")
-                }
-            })
-            .unwrap_or(false);
-        if confirm {
-            let preview = self.pending_preview.take().expect("confirmed plan");
-            let change = match preview {
-                Preview::Apply(plan) => Commit::Apply(plan),
-                Preview::Recover(recovery) => Commit::Recover(recovery),
-                Preview::Inspect(_) => unreachable!("inspection has no apply button"),
-            };
-            self.status = self
-                .session
-                .submit(change, ui.waker())
-                .unwrap_or_else(|error| error.to_string());
-            ui.request_repaint();
-        }
-    }
 }
 
 fn dialog_buttons(ui: &mut Ui<'_>, id: &str, label: &str) -> bool {
@@ -1002,22 +969,6 @@ fn dialog_buttons(ui: &mut Ui<'_>, id: &str, label: &str) -> bool {
         }
         confirmed
     })
-}
-
-fn preview_value(value: &Variable, reveal: bool) -> String {
-    if !value.exists {
-        "（不存在）".into()
-    } else {
-        shown_value(&value.name, &value.value, reveal)
-    }
-}
-
-fn entry_preview(entry: Option<&Entry>, reveal: bool) -> String {
-    match entry {
-        None => "（无组定义）".into(),
-        Some(entry) if entry.mode == Mode::Delete => "启用时删除变量".into(),
-        Some(entry) => shown_value(&entry.name, &entry.value, reveal),
-    }
 }
 
 fn outcome(result: Result<()>, success: &str) -> String {
