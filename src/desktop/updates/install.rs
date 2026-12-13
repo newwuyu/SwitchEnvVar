@@ -93,6 +93,10 @@ impl Layout {
     }
 }
 
+pub(in crate::desktop) fn pin_data_setup(executable: &Path) -> io::Result<impl Sized> {
+    permissions::check(executable, None)
+}
+
 fn unsupported_path() -> io::Error {
     io::Error::other("找不到可覆盖更新的 SwitchEnv.exe 安装目录。")
 }
@@ -259,6 +263,10 @@ pub(in crate::desktop) fn check_interrupted(
         return Ok(false);
     }
     let _guard = layout.trusted(fixture)?;
+    if !fixture && !native::is_elevated() {
+        native::request_recovery(executable, data)?;
+        return Ok(true);
+    }
     let _lock = match layout.lock() {
         Ok(lock) => lock,
         Err(error) if error.raw_os_error() == Some(32) => return Ok(true),

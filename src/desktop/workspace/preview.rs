@@ -27,6 +27,12 @@ impl Workspace {
         }
         let plan = preview.plan();
         let inspecting = matches!(preview, Preview::Inspect(_));
+        let needs_admin = !self.session.demo
+            && !super::admin_token()
+            && plan
+                .changes
+                .iter()
+                .any(|change| change.after.scope == SYSTEM);
         let details = preview_rows(plan, self.preview_reveal);
         let body_height = (ui.window_size().1 - 278.).clamp(160., 400.);
         let confirm = ui
@@ -86,7 +92,15 @@ impl Workspace {
                     }
                     false
                 } else {
-                    dialog_buttons(ui, PREVIEW, "确认应用")
+                    dialog_buttons(
+                        ui,
+                        PREVIEW,
+                        if needs_admin {
+                            "确认应用（需要管理员权限）"
+                        } else {
+                            "确认应用"
+                        },
+                    )
                 }
             })
             .unwrap_or(false);

@@ -170,6 +170,13 @@ fn key_for(scope: Scope) -> Result<(HKEY, &'static str)> {
 }
 
 impl Environment for RegistryEnvironment {
+    fn for_commit(
+        &self,
+        changes: &[crate::domain::Change],
+    ) -> Result<Option<Box<dyn Environment>>> {
+        super::system_batch::delegate(changes)
+    }
+
     fn read_value(&mut self, name: &str, scope: Scope) -> Result<Variable> {
         let (parent, path) = key_for(scope)?;
         if let Some(key) = RegistryKey::open(parent, path, KEY_QUERY_VALUE)?

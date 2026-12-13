@@ -132,14 +132,35 @@ pub(super) fn request_elevation(
     directory: &Path,
     arguments: &[String],
 ) -> Result<()> {
-    launch_elevated(executable, directory, arguments, false)
+    launch_elevated(executable, directory, arguments, false).map(drop)
 }
 
 pub(in crate::desktop) fn authorize_update(executable: &Path, arguments: &[String]) -> Result<()> {
+    run_action(
+        executable,
+        arguments,
+        "管理员更新准备未完成，请核对账号和安装目录权限后重试。",
+    )
+}
+
+pub(super) fn launch_action(executable: &Path, arguments: &[String]) -> Result<OwnedHandle> {
     let directory = executable
         .parent()
         .ok_or_else(|| invalid("找不到程序目录。"))?;
-    launch_elevated(executable, directory, arguments, true)
+    launch_elevated(executable, directory, arguments, true)?
+        .ok_or_else(|| invalid("请使用当前 Windows 账号确认权限。"))
+}
+
+pub(super) fn run_action(executable: &Path, arguments: &[String], message: &str) -> Result<()> {
+    let child = launch_action(executable, arguments)?;
+    let mut code = 0;
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), 30_000) } != WAIT_OBJECT_0
+        || unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0
+        || code != 0
+    {
+        return Err(invalid(message));
+    }
+    Ok(())
 }
 
 fn launch_elevated(
@@ -147,7 +168,7 @@ fn launch_elevated(
     directory: &Path,
     arguments: &[String],
     wait_for_staging: bool,
-) -> Result<()> {
+) -> Result<Option<OwnedHandle>> {
     let quoted = arguments
         .iter()
         .map(|arg| quote(arg))
@@ -178,27 +199,12 @@ fn launch_elevated(
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
             return if wait_for_staging {
-                Err(invalid("已取消管理员确认，当前版本继续运行。"))
+                Err(invalid("已取消管理员确认，本次操作未执行。"))
             } else {
-                Ok(())
+                Ok(None)
             };
         }
         return Err(error.into());
     }
-    if wait_for_staging {
-        if info.hProcess.is_null() {
-            return Err(invalid("未取得更新进程句柄，当前版本继续运行。"));
-        }
-        let child = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-        let mut code = 0;
-        if unsafe { WaitForSingleObject(child.as_raw_handle(), 30_000) } != WAIT_OBJECT_0
-            || unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0
-            || code != 0
-        {
-            return Err(invalid(
-                "管理员更新准备未完成，请核对账号和安装目录权限后重试。",
-            ));
-        }
-    }
-    Ok(())
+    Ok((!info.hProcess.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(info.hProcess) }))
 }

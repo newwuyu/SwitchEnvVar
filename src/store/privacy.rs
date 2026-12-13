@@ -8,15 +8,14 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
-    SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SetKernelObjectSecurity,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
 };
 
 use super::ensure_single_file;
@@ -37,8 +36,53 @@ pub(super) fn check_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Only the owning account may read the private JSON files outside an elevated
-/// session. Keep the existing administrator-only write contract and V2 format.
+#[cfg(feature = "windows-integration")]
+fn is_backup(name: &str) -> bool {
+    name.as_bytes().get(..16).is_some_and(|stamp| {
+        stamp.iter().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 15) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+    }) && [".json", ".json.bak", ".json.tmp"]
+        .iter()
+        .any(|end| name.ends_with(end))
+}
+
+#[cfg(feature = "windows-integration")]
+fn dedicated(root: &Path, backups: bool) -> io::Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let kind = entry.file_type()?;
+        if !backups && name == "backups" && kind.is_dir() {
+            check_directory(&entry.path())?;
+            if !dedicated(&entry.path(), true)? {
+                return Ok(false);
+            }
+        } else if !kind.is_file()
+            || !(if backups {
+                is_backup(&name)
+            } else {
+                name == ".switchenv.lock"
+                    || ["state.json", "pending.json", "settings.json"]
+                        .iter()
+                        .any(|base| {
+                            name.strip_prefix(base)
+                                .is_some_and(|s| matches!(s, "" | ".bak" | ".tmp"))
+                        })
+            })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Private application data is writable by its account, administrators and SYSTEM only.
 pub(super) struct PrivateFiles {
     sddl: Vec<u16>,
 }
@@ -54,7 +98,7 @@ impl PrivateFiles {
             return Err(io::Error::other("配置账号标识无效。"));
         }
         Ok(Self {
-            sddl: format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})")
+            sddl: format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x13019f;;;{sid})")
                 .encode_utf16()
                 .chain([0])
                 .collect(),
@@ -62,9 +106,40 @@ impl PrivateFiles {
     }
 
     #[cfg(feature = "windows-integration")]
+    pub(super) fn prepare_data(root: &Path, sid: &str) -> io::Result<()> {
+        let files = Self::new(sid)?;
+        // Directory owners need to create and replace data, not to change the
+        // installation ACL. Do not propagate changes to existing unrelated files.
+        let dirs = Self {
+            sddl: format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;{sid})(A;OICIIO;0x1301bf;;;{sid})")
+                .encode_utf16().chain([0]).collect(),
+        };
+        check_directory(root)?;
+        // Windows can change inheritance flags on children even for a DACL
+        // written through a directory handle. Never do this in a shared tree.
+        if dedicated(root, false)? {
+            // Provision both now so switching back from an administrator
+            // session never needs elevation just to create a backup.
+            std::fs::create_dir_all(root.join("backups"))?;
+            for dir in [root.to_owned(), root.join("backups")] {
+                if dir.try_exists()? {
+                    check_directory(&dir)?;
+                    dirs.protect(&dir, true)?;
+                }
+            }
+        }
+        let lock = root.join(".switchenv.lock");
+        if !lock.try_exists()? {
+            drop(std::fs::File::create_new(&lock)?);
+        }
+        files.protect_file(&lock)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "windows-integration")]
     pub(super) fn protect_existing(&self, root: &Path) -> io::Result<()> {
         check_directory(root)?;
-        for name in ["state.json", "pending.json"] {
+        for name in ["state.json", "pending.json", "settings.json"] {
             for suffix in ["", ".bak", ".tmp"] {
                 let path = root.join(format!("{name}{suffix}"));
                 if path.try_exists()? {
@@ -80,18 +155,7 @@ impl PrivateFiles {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 // A custom --data-dir can contain unrelated documents.
-                if name.as_bytes().get(..16).is_some_and(|stamp| {
-                    stamp.iter().enumerate().all(|(i, byte)| {
-                        if matches!(i, 8 | 15) {
-                            *byte == b'-'
-                        } else {
-                            byte.is_ascii_digit()
-                        }
-                    })
-                }) && [".json", ".json.bak", ".json.tmp"]
-                    .iter()
-                    .any(|end| name.ends_with(end))
-                {
+                if is_backup(&name) {
                     self.protect_file(&entry.path())?;
                 }
             }
@@ -100,13 +164,34 @@ impl PrivateFiles {
     }
 
     pub(super) fn protect_file(&self, path: &Path) -> io::Result<()> {
-        let file = OpenOptions::new()
-            .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        ensure_single_file(&file)?;
-        let handle = file.as_raw_handle();
+        self.protect(path, false)
+    }
+
+    fn protect(&self, path: &Path, directory: bool) -> io::Result<()> {
+        let open = |access| {
+            let file = OpenOptions::new()
+                .access_mode(access | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(
+                    FILE_FLAG_OPEN_REPARSE_POINT
+                        | if directory {
+                            FILE_FLAG_BACKUP_SEMANTICS
+                        } else {
+                            0
+                        },
+                )
+                .open(path)?;
+            if directory {
+                let info = file.metadata()?;
+                if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::other("不能修改链接目录的权限。"));
+                }
+            } else {
+                ensure_single_file(&file)?;
+            }
+            Ok(file)
+        };
+        let file = open(READ_CONTROL)?;
         let mut policy = null_mut();
         let mut acl = null_mut();
         let mut present = 0;
@@ -132,19 +217,17 @@ impl PrivateFiles {
             if matches_policy(&file, &*acl)? {
                 return Ok(());
             }
-            let status = SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                acl,
-                null_mut(),
-            );
-            if status != 0 {
-                return Err(io::Error::from_raw_os_error(status as i32));
+            // Reopening for WRITE_DAC is only necessary during creation or upgrade.
+            let writable = open(READ_CONTROL | WRITE_DAC)?;
+            if SetKernelObjectSecurity(
+                writable.as_raw_handle(),
+                DACL_SECURITY_INFORMATION,
+                policy.0,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
             }
-            if !matches_policy(&file, &*acl)? {
+            if !matches_policy(&writable, &*acl)? {
                 return Err(io::Error::other(
                     "无法确认私人数据的读取权限，请检查文件系统和访问规则。",
                 ));
@@ -196,7 +279,7 @@ mod tests {
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSidToSidW,
     };
     use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER, EqualSid, GetAce};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
     fn permissions(path: &Path) -> String {
         let file = fs::File::open(path).unwrap();
@@ -267,7 +350,7 @@ mod tests {
             for (sid, rights) in [
                 ("S-1-5-18", FILE_ALL_ACCESS),
                 ("S-1-5-32-544", FILE_ALL_ACCESS),
-                (current_sid, FILE_GENERIC_READ),
+                (current_sid, 0x13019f),
             ] {
                 let wide: Vec<u16> = sid.encode_utf16().chain([0]).collect();
                 let mut expected = null_mut();
@@ -294,6 +377,50 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Windows filesystem that permits changing file ACLs"]
+    fn safety_private_files_upgrade_dedicated_data_and_reopen() {
+        let sid = crate::desktop::windows_sid().unwrap();
+        let root = std::env::temp_dir().join(format!("switchenv-v5-{}", uuid::Uuid::new_v4()));
+        let mut store = FileStore::open(&root).unwrap();
+        let data = root.join("state.json");
+        let lock = root.join(".switchenv.lock");
+        let backups = root.join("backups");
+        fs::create_dir(&backups).unwrap();
+        let backup = backups.join("20261211-110000-legacy.json");
+        fs::write(&backup, b"{}").unwrap();
+        store.save(&State::default()).unwrap();
+        let original = fs::read(&data).unwrap();
+        let old = PrivateFiles {
+            sddl: format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{sid})")
+                .encode_utf16()
+                .chain([0])
+                .collect(),
+        };
+        old.protect_file(&data).unwrap();
+        for _ in 0..2 {
+            store.prepare_adjacent_data(&sid).unwrap();
+            store
+                .protect_user_files(&sid, &store.load().unwrap())
+                .unwrap();
+            let _guard = store.lock_writes().unwrap();
+            store.save(&store.load().unwrap()).unwrap();
+        }
+        assert_eq!(fs::read(&data).unwrap(), original);
+        for file in [&data, &lock, &backup] {
+            assert_private_access(file, &sid);
+        }
+        let cleanup = PrivateFiles {
+            sddl: format!("D:P(A;;FA;;;{sid})")
+                .encode_utf16()
+                .chain([0])
+                .collect(),
+        };
+        cleanup.protect(&backups, true).unwrap();
+        cleanup.protect(&root, true).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Windows filesystem that permits changing file ACLs"]
     fn safety_private_files_limit_existing_and_new_data_without_changing_unrelated_files() {
         let sid = crate::desktop::windows_sid().unwrap();
         let root = std::env::temp_dir().join(format!("switchenv-acl-{}", uuid::Uuid::new_v4()));
@@ -306,14 +433,24 @@ mod tests {
         let backup = backups.join("20261210-120000-original.json");
         fs::write(&backup, "{}").unwrap();
         let state = State::default();
+        store.prepare_adjacent_data(&sid).unwrap();
         store.protect_user_files(&sid, &state).unwrap();
+        store.prepare_adjacent_data(&sid).unwrap();
+        store.protect_user_files(&sid, &state).unwrap();
+        store
+            .save_preferences(
+                Default::default(),
+                crate::store::Preferences { always_admin: true },
+            )
+            .unwrap();
+        assert_private_access(&root.join("settings.json"), &sid);
         store.save(&state).unwrap();
         let path = root.join("state.json");
         assert_eq!(store.load().unwrap(), state);
         assert_eq!(permissions(&unrelated), original);
         for file in [&backup, &path] {
             assert_private_access(file, &sid);
-            // Let a standard-user test runner clean up its own fixture.
+            // The file owner may still reset its own test files.
             let cleanup = PrivateFiles {
                 sddl: format!("D:P(A;;FA;;;{sid})")
                     .encode_utf16()

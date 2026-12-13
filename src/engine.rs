@@ -6,6 +6,10 @@ use crate::domain::{
 };
 
 pub trait Environment {
+    /// An optional short-lived delegate for this confirmed transaction only.
+    fn for_commit(&self, _changes: &[Change]) -> Result<Option<Box<dyn Environment>>> {
+        Ok(None)
+    }
     fn read(&mut self) -> Result<Snapshot>;
     fn read_value(&mut self, name: &str, scope: Scope) -> Result<Variable> {
         Ok(self.read()?.get(name, scope))
@@ -358,7 +362,7 @@ impl Recovery {
     }
 }
 
-fn validate_change(change: &Change) -> Result<()> {
+pub(crate) fn validate_change(change: &Change) -> Result<()> {
     if change.before.key() != change.after.key() {
         return Err(invalid("修改前后必须是同一变量。"));
     }

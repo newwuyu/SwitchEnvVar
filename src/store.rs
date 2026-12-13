@@ -18,6 +18,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::domain::{Pending, Result, State, conflict, invalid, invariant_uppercase};
 use crate::engine::Store;
 
+#[cfg(feature = "windows-integration")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Preferences {
+    pub always_admin: bool,
+}
+
 pub struct FileStore {
     root: PathBuf,
     state_seen: Cell<bool>,
@@ -51,6 +58,26 @@ impl FileStore {
         policy.protect_existing(&self.root)?;
         self.private_files = Some(policy);
         Ok(())
+    }
+
+    #[cfg(feature = "windows-integration")]
+    pub(crate) fn prepare_adjacent_data(&self, sid: &str) -> Result<()> {
+        privacy::PrivateFiles::prepare_data(&self.root, sid)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "windows-integration")]
+    pub(crate) fn preferences(&self) -> Result<Preferences> {
+        Ok(read_json(&self.root.join("settings.json"))?.unwrap_or_default())
+    }
+
+    #[cfg(feature = "windows-integration")]
+    pub(crate) fn save_preferences(&self, expected: Preferences, next: Preferences) -> Result<()> {
+        let _lock = self.lock_writes()?;
+        if self.preferences()? != expected {
+            return Err(conflict("启动设置已发生变化，请重新打开设置。"));
+        }
+        self.write_internal(&self.root.join("settings.json"), &next)
     }
 
     fn write_internal(&self, path: &Path, value: &impl Serialize) -> Result<()> {
@@ -99,14 +126,19 @@ impl FileStore {
             if first == "BACKUPS"
                 || first == ".SWITCHENV.LOCK"
                 || first.starts_with(".SWITCHENV-") && first.ends_with(".TMP")
-                || ["STATE.JSON", "PENDING.JSON", "MOCK-ENVIRONMENT.JSON"]
-                    .iter()
-                    .any(|&reserved| {
-                        first == reserved
-                            || first
-                                .strip_prefix(reserved)
-                                .is_some_and(|suffix| suffix.starts_with('.'))
-                    })
+                || [
+                    "STATE.JSON",
+                    "PENDING.JSON",
+                    "SETTINGS.JSON",
+                    "MOCK-ENVIRONMENT.JSON",
+                ]
+                .iter()
+                .any(|&reserved| {
+                    first == reserved
+                        || first
+                            .strip_prefix(reserved)
+                            .is_some_and(|suffix| suffix.starts_with('.'))
+                })
             {
                 return Err(reserved());
             }
@@ -313,4 +345,30 @@ fn replace_json(path: &Path, temporary: &Path, file: File, value: &impl Serializ
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "windows-integration"))]
+mod preference_tests {
+    use super::*;
+    #[test]
+    fn run_level_is_separate_from_legacy_state_and_protected_from_exports() {
+        let dir = std::env::temp_dir().join(format!("switchenv-prefs-{}", uuid::Uuid::new_v4()));
+        let store = FileStore::open(&dir).unwrap();
+        let on = Preferences { always_admin: true };
+        let off = Preferences::default();
+        assert_eq!(store.preferences().unwrap(), off);
+        assert!(!dir.join("settings.json").exists());
+        store.save_preferences(off, on).unwrap();
+        assert_eq!(FileStore::open(&dir).unwrap().preferences().unwrap(), on);
+        assert!(store.save_preferences(off, off).is_err());
+        assert!(!dir.join("state.json").exists());
+        assert!(
+            store
+                .export_profiles(&dir.join("settings.json"), &State::default())
+                .is_err()
+        );
+        store.save_preferences(on, off).unwrap();
+        assert_eq!(store.preferences().unwrap(), off);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

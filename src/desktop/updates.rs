@@ -14,7 +14,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     IDispatch, IServiceProvider,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VariantClear};
 use windows::Win32::UI::Shell::{
     CSIDL_DESKTOP, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows,
     SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
@@ -256,6 +256,12 @@ fn release_url(version: &Version) -> String {
 }
 
 fn open_release(version: &Version) -> windows::core::Result<()> {
+    shell_open(&release_url(version), "")
+}
+
+/// Route through the interactive desktop, so an elevated updater doesn't
+/// accidentally leave the new UI running with its own administrator token.
+pub(super) fn shell_open(target: &str, arguments: &str) -> windows::core::Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
     let result = (|| unsafe {
         // Ask the desktop shell to open the link with the interactive user's permissions.
@@ -272,13 +278,15 @@ fn open_release(version: &Version) -> windows::core::Result<()> {
             .GetItemObject(SVGIO_BACKGROUND)?;
         let folder: IShellFolderViewDual = folder_dispatch.cast()?;
         let shell: IShellDispatch2 = folder.Application()?.cast()?;
-        shell.ShellExecute(
-            &BSTR::from(release_url(version)),
-            &empty,
-            &empty,
-            &empty,
-            &empty,
-        )
+        let mut parameters = VARIANT::default();
+        if !arguments.is_empty() {
+            let value = &mut *parameters.Anonymous.Anonymous;
+            value.vt = VT_BSTR;
+            value.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(arguments));
+        }
+        let opened = shell.ShellExecute(&BSTR::from(target), &parameters, &empty, &empty, &empty);
+        let _ = VariantClear(&mut parameters);
+        opened
     })();
     unsafe { CoUninitialize() };
     result

@@ -14,6 +14,8 @@ use crate::domain::{
 mod editors;
 mod operations;
 mod preview;
+mod settings;
+use settings::admin_token;
 #[cfg(test)]
 mod tests;
 use editors::{EntryEditor, PROFILE_EDITOR, ProfileEditor, VARIABLE_EDITOR};
@@ -30,6 +32,7 @@ enum Page {
     Local,
     Profile(String),
     History,
+    Settings,
 }
 
 struct MoveDraft {
@@ -118,6 +121,10 @@ pub(super) struct Workspace {
     update_data: Option<PathBuf>,
     #[cfg(feature = "windows-integration")]
     pub(super) ready_marker: Option<PathBuf>,
+    #[cfg(feature = "windows-integration")]
+    pub(super) ordinary_ready: Option<std::os::windows::io::OwnedHandle>,
+    pub(super) always_admin: bool,
+    settings_status: String,
 }
 
 impl Workspace {
@@ -147,6 +154,10 @@ impl Workspace {
             update_data: None,
             #[cfg(feature = "windows-integration")]
             ready_marker: None,
+            #[cfg(feature = "windows-integration")]
+            ordinary_ready: None,
+            always_admin: false,
+            settings_status: String::new(),
         }
     }
 
@@ -197,7 +208,8 @@ impl Workspace {
         migration: Result<()>,
     ) {
         if let Err(error) = migration {
-            self.status = error.to_string();
+            self.settings_status = error.to_string();
+            self.status = self.settings_status.clone();
         }
         let enabled = match startup.enabled() {
             Ok(enabled) => Some(enabled),
@@ -374,17 +386,8 @@ impl Workspace {
                         self.open_profile_editor(ui, None);
                     }
                     ui.separator();
-                    self.startup_control(ui);
-                    ui.text(if self.session.demo {
-                        "模拟环境"
-                    } else {
-                        "已使用管理员权限"
-                    })
-                    .text_sm()
-                    .muted();
-                    if ui.button(self.help_label()).ghost().clicked() {
-                        ui.open_dialog(HELP);
-                    }
+                    let label = self.settings_label();
+                    ui.sidebar_item(&mut self.page, Page::Settings, label);
                 });
             if self.page != previous_page {
                 self.table.clear_selection();
@@ -395,7 +398,11 @@ impl Workspace {
                 .p(if compact { 14 } else { 22 })
                 .gap(if compact { 8 } else { 12 })
                 .children(|ui| {
-                    self.page_content(ui, &mut action, tray_available);
+                    if self.page == Page::Settings {
+                        self.settings_page(ui);
+                    } else {
+                        self.page_content(ui, &mut action, tray_available);
+                    }
                 });
         });
         if let Some(action) = action {
@@ -410,16 +417,16 @@ impl Workspace {
         self.help_dialog(ui);
     }
 
-    fn help_label(&self) -> &'static str {
+    fn settings_label(&self) -> &'static str {
         #[cfg(feature = "windows-integration")]
         if self
             .updates
             .as_ref()
             .is_some_and(|updates| updates.available())
         {
-            return "使用帮助 · 有新版本";
+            return "设置 · 有新版本";
         }
-        "使用帮助"
+        "设置"
     }
 
     fn help_dialog(&mut self, ui: &mut Ui<'_>) {
@@ -429,11 +436,6 @@ impl Workspace {
             .children(|ui| {
                 ui.scroll().w_fill().max_h(help_height).children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| {
-                        #[cfg(feature = "windows-integration")]
-                        if let Some(updates) = &mut self.updates {
-                            updates.ui(ui, self.update_data.as_deref());
-                            ui.separator();
-                        }
                         ui.text("多个配置组可以同时启用，编号越大优先级越高。修改已启用的组后，点击「应用配置组更新」。");
                         ui.text("本机编辑、启停和移动会先预览。切换记录支持查看详情和恢复上次状态。退出后保留已生效的配置。");
                         ui.text("Ctrl+N 新建配置组 · F5 刷新 · Ctrl+A 全选当前结果");
@@ -447,44 +449,11 @@ impl Workspace {
             });
     }
 
-    fn startup_control(&mut self, ui: &mut Ui<'_>) {
-        #[cfg(feature = "windows-integration")]
-        if let Some((startup, state)) = &mut self.login_startup {
-            let mut enabled = state.unwrap_or(false);
-            if ui
-                .checkbox(&mut enabled, "开机自启")
-                .aria_label("管理员开机自启")
-                .disabled(state.is_none())
-                .changed()
-            {
-                match startup.set_enabled(enabled) {
-                    Ok(()) => {
-                        *state = Some(enabled);
-                        self.status = if enabled {
-                            "已开启管理员自启 · 登录 Windows 后驻留托盘"
-                        } else {
-                            "已关闭开机自启"
-                        }
-                        .into();
-                    }
-                    Err(error) => {
-                        *state = startup.enabled().ok();
-                        self.status = error.to_string();
-                    }
-                }
-            }
-            return;
-        }
-        let mut enabled = false;
-        ui.checkbox(&mut enabled, "开机自启")
-            .aria_label("管理员开机自启")
-            .disabled(true);
-    }
-
     fn page_content(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>, tray_available: bool) {
         let title = match &self.page {
             Page::Local => "本机环境",
             Page::History => "切换记录",
+            Page::Settings => return,
             Page::Profile(id) => self
                 .session
                 .state
@@ -667,7 +636,7 @@ impl Workspace {
                 self.open_terminal();
             }
             match &self.page {
-                Page::Local => {}
+                Page::Local | Page::Settings => {}
                 Page::History => {
                     if ui
                         .button("恢复上次状态")
