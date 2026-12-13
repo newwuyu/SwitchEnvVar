@@ -116,7 +116,7 @@ fn trimmed(text: &str) -> &str {
 pub(crate) struct Key(Scope, String);
 
 impl Key {
-    fn new(scope: Scope, name: &str) -> Self {
+    pub(crate) fn new(scope: Scope, name: &str) -> Self {
         Self(scope, invariant_uppercase(name))
     }
 
@@ -463,6 +463,22 @@ pub struct History {
 }
 
 impl History {
+    fn has_effect(&self) -> bool {
+        !self.changes.is_empty()
+            || self
+                .profile_changes
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
+            || self
+                .description_changes
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
+            || !same_groups(
+                self.before_groups.as_deref().unwrap_or_default(),
+                self.after_groups.as_deref().unwrap_or_default(),
+            )
+    }
+
     pub(crate) fn normalize(&mut self) -> Result<()> {
         let before = self
             .before_groups
@@ -511,6 +527,10 @@ impl Default for State {
 }
 
 impl State {
+    pub fn latest_change(&self) -> Option<&History> {
+        self.history.iter().find(|item| item.has_effect())
+    }
+
     pub fn create_profile(&mut self, name: &str, note: &str) -> Result<String> {
         let name = profile_name(name)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -772,6 +792,13 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn has_effect(&self) -> bool {
+        !self.changes.is_empty()
+            || !self.profile_changes.is_empty()
+            || !self.description_changes.is_empty()
+            || !same_groups(&self.before_groups, &self.next_groups)
+    }
+
     fn description(&mut self, state: &State, name: &str, scope: Scope, after: Option<&str>) {
         let after = after.filter(|text| !text.is_empty());
         let before = state.description(scope, name);

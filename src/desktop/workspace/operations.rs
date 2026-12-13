@@ -209,7 +209,7 @@ impl Workspace {
             Ok(plan) => {
                 ui.close_dialog(VARIABLE_EDITOR);
                 if let Some(plan) = plan {
-                    self.show_preview(ui, plan, PreviewKind::Apply);
+                    self.open_preview(ui, Ok(plan));
                 } else {
                     self.status = "已保存变量".into();
                 }
@@ -351,33 +351,11 @@ impl Workspace {
     }
 
     pub(super) fn preview_recovery(&mut self, ui: &mut Ui<'_>) {
-        if let Err(error) = self.session.refresh() {
-            self.status = error.to_string();
-            return;
+        match self.session.preview_recovery() {
+            Ok(Some(recovery)) => self.show_preview(ui, Preview::Recover(Box::new(recovery))),
+            Ok(None) => self.reload(),
+            Err(error) => self.status = error.to_string(),
         }
-        let Some(journal) = &self.session.pending else {
-            return;
-        };
-        let mut plan = Plan {
-            label: format!("恢复未完成的修改 · {}", journal.transaction.label),
-            ..Plan::default()
-        };
-        for change in &journal.transaction.changes {
-            let actual = self
-                .session
-                .snapshot
-                .get(&change.after.name, change.after.scope);
-            if actual.same_value(&change.after) {
-                plan.changes.push(Change {
-                    before: actual,
-                    after: change.before.clone(),
-                });
-            } else if !actual.same_value(&change.before) {
-                self.status = format!("{} 已被其他软件修改，恢复记录已保留。", change.after.name);
-                return;
-            }
-        }
-        self.show_preview(ui, plan, PreviewKind::Recover);
     }
 
     pub(super) fn begin_export(&mut self, ui: &mut Ui<'_>) {
@@ -452,14 +430,14 @@ impl Workspace {
     pub(super) fn open_terminal(&mut self) {
         if self.session.demo {
             self.status = "演示环境使用模拟变量".into();
-            return;
-        }
-        #[cfg(feature = "windows-integration")]
-        {
-            self.status = outcome(
-                super::super::native::open_fresh_terminal(),
-                "已打开使用最新环境的 PowerShell",
-            );
+        } else {
+            #[cfg(feature = "windows-integration")]
+            {
+                self.status = outcome(
+                    super::super::native::open_fresh_terminal(),
+                    "已打开使用最新环境的 PowerShell",
+                );
+            }
         }
     }
 }

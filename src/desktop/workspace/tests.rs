@@ -327,3 +327,162 @@ fn sidebar_search_filters_profile_links_without_changing_definitions() {
     assert!(!h.has_control(Role::Link, "Java 工具链"));
     assert_eq!(h.persisted().profiles.len(), 3);
 }
+
+fn activate_java(h: &mut Harness) {
+    let id = h.app.0.session.state.profiles[0].id.clone();
+    h.app.0.request_tray_change(Some(id));
+    h.frame();
+    h.frame();
+    h.button("确认应用");
+    h.frame();
+    assert_eq!(
+        h.persisted().active_profile_ids().count(),
+        1,
+        "{}",
+        h.app.0.status
+    );
+}
+
+#[test]
+fn safety_export_cannot_overwrite_the_store_or_its_recovery_files() {
+    let mut h = Harness::new();
+    activate_java(&mut h);
+    let before = h.persisted();
+    let store = FileStore::open(&h.directory).unwrap();
+    for name in [
+        "state.json",
+        "STATE.JSON",
+        "state.json.bak",
+        "state.json.tmp",
+        "pending.json",
+        "pending.json.bak",
+        "backups/record.json",
+        "nested/../state.json",
+    ] {
+        assert!(
+            store
+                .export_profiles(&h.directory.join(name), &before)
+                .is_err(),
+            "{name}"
+        );
+    }
+    let target = h.directory.join("state.json");
+    let selection = h.button("导出");
+    h.choose_file(selection, &target);
+    assert_eq!(h.persisted(), before);
+    assert!(!h.directory.join("pending.json").exists());
+    assert!(!h.directory.join("backups/record.json").exists());
+}
+
+#[test]
+fn safety_preview_rejects_a_concurrent_state_change_and_keeps_the_other_save() {
+    let mut h = Harness::new();
+    let id = h.app.0.session.state.profiles[0].id.clone();
+    h.app.0.request_tray_change(Some(id));
+    h.frame();
+    h.frame();
+    let mut store = FileStore::open(&h.directory).unwrap();
+    let mut other = store.load().unwrap();
+    other.create_profile("另一处保存的配置组", "").unwrap();
+    store.save(&other).unwrap();
+    h.button("确认应用");
+    h.frame();
+    assert_eq!(h.persisted().profiles.len(), 4);
+    assert_eq!(h.persisted(), other);
+    assert!(
+        !h.app
+            .0
+            .session
+            .snapshot
+            .get("JAVA_TOOL_OPTIONS", USER)
+            .exists
+    );
+    assert!(!h.directory.join("pending.json").exists());
+    h.button("刷新");
+    h.frame();
+    assert!(h.has_control(Role::Link, "另一处保存的配置组"));
+}
+
+#[test]
+fn safety_recovery_rejects_a_change_to_a_key_omitted_from_preview() {
+    use crate::domain::Pending;
+    let mut h = Harness::new();
+    let before = h.persisted();
+    activate_java(&mut h);
+    let transaction = h.persisted().history.remove(0);
+    let mut store = FileStore::open(&h.directory).unwrap();
+    store.save(&before).unwrap();
+    store
+        .save_pending(&Pending {
+            transaction: transaction.clone(),
+            before_state: before,
+        })
+        .unwrap();
+
+    let file = h.directory.join("mock-environment.json");
+    let after = fs::read(&file).unwrap();
+    let mut partial: Vec<Variable> = serde_json::from_slice(&after).unwrap();
+    let path = transaction
+        .changes
+        .iter()
+        .find(|c| c.before.name == "Path")
+        .unwrap();
+    *partial
+        .iter_mut()
+        .find(|v| v.name == "Path" && v.scope == USER)
+        .unwrap() = path.before.clone();
+    fs::write(&file, serde_json::to_vec(&partial).unwrap()).unwrap();
+    h.app.0 = Workspace::new(super::super::demo::open(&h.directory).unwrap());
+    h.frame();
+    h.button("恢复未完成的修改");
+    h.frame();
+    assert_eq!(
+        h.app
+            .0
+            .pending_preview
+            .as_ref()
+            .unwrap()
+            .plan()
+            .changes
+            .len(),
+        1
+    );
+    fs::write(&file, &after).unwrap();
+    h.button("确认应用");
+    h.frame();
+    assert_eq!(h.app.0.session.snapshot.get("Path", USER), path.after);
+    assert!(
+        h.app
+            .0
+            .session
+            .snapshot
+            .get("JAVA_TOOL_OPTIONS", USER)
+            .exists
+    );
+    assert!(store.load_pending().unwrap().is_some());
+    h.button("恢复未完成的修改");
+    h.frame();
+    h.button("确认应用");
+    h.frame();
+    assert_eq!(h.app.0.session.snapshot.get("Path", USER), path.before);
+    assert!(store.load_pending().unwrap().is_none());
+}
+
+#[test]
+fn safety_identical_group_update_preserves_the_last_meaningful_undo() {
+    let mut h = Harness::new();
+    activate_java(&mut h);
+    h.app.0.page = Page::Profile(h.persisted().profiles[0].id.clone());
+    h.frame();
+    h.button("应用配置组更新");
+    h.frame();
+    assert!(!h.has_control(Role::Button, "确认应用"));
+    assert_eq!(h.persisted().history.len(), 1);
+    h.app.0.page = Page::History;
+    h.frame();
+    h.button("恢复上次状态");
+    h.frame();
+    h.button("确认应用");
+    h.frame();
+    assert_eq!(h.persisted().active_profile_ids().count(), 0);
+}

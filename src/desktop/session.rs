@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::domain::{Error, Pending, Plan, Result, Snapshot, State};
-use crate::engine::{Engine, Environment, Store};
+use crate::engine::{Engine, Environment, Recovery, Store};
 use crate::store::FileStore;
 
 pub(super) struct Session {
@@ -44,15 +44,30 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn reload(&mut self) -> Result<()> {
+        let state = self.store.load()?;
+        if state.user_sid != self.state.user_sid {
+            return Err(crate::domain::conflict(
+                "配置所属账号已发生变化，无法重新加载。",
+            ));
+        }
+        self.refresh()?;
+        self.state = state;
+        Ok(())
+    }
+
     pub(super) fn update_state<T>(
         &mut self,
         edit: impl FnOnce(&mut State) -> Result<T>,
     ) -> Result<T> {
+        let _guard = self.store.lock_writes()?;
+        self.store.require_current(&self.state)?;
         if self.store.load_pending()?.is_some() {
             return Err(Error::Pending);
         }
         let mut next = self.state.clone();
         let result = edit(&mut next)?;
+        self.store.require_current(&self.state)?;
         self.store.save(&next)?;
         self.state = next;
         Ok(result)
@@ -80,12 +95,20 @@ impl Session {
         self.finish(result)
     }
 
-    pub(super) fn recover(&mut self) -> Result<()> {
+    pub(super) fn preview_recovery(&mut self) -> Result<Option<Recovery>> {
+        Engine {
+            environment: self.environment.as_mut(),
+            store: &mut self.store,
+        }
+        .preview_recovery(&self.state)
+    }
+
+    pub(super) fn recover(&mut self, recovery: Recovery) -> Result<()> {
         let result = Engine {
             environment: self.environment.as_mut(),
             store: &mut self.store,
         }
-        .recover(&self.state);
+        .recover_confirmed(&self.state, recovery);
         self.finish(result)
     }
 

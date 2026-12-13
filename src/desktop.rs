@@ -262,3 +262,6 @@ pub fn run_preview() -> std::process::ExitCode {
 
 #[cfg(feature = "windows-integration")]
 pub use native::run_candidate;
+
+#[cfg(all(test, feature = "windows-integration"))]
+pub(crate) use native::windows_sid;
