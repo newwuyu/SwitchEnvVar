@@ -178,7 +178,9 @@ impl Instance {
         let mut descriptor = null_mut();
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide(&format!("D:P(A;;GA;;;{sid})")).as_ptr(),
+                // Permit this account's medium-integrity launcher to signal an
+                // elevated tray without elevating a second copy.
+                wide(&format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)")).as_ptr(),
                 1,
                 &mut descriptor,
                 null_mut(),

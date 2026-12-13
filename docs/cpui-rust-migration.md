@@ -8,7 +8,7 @@ SwitchEnvVar 将迁为一个面向 Windows 10/11 x64 的 Rust 便携程序。CPU
 
 - 首个 Rust 正式版支持原目录覆盖升级。沿用 `SwitchEnv.exe`、现有数据目录、已启用配置组、历史、待恢复事务和登录自启。用最新状态验证回退到 C# 0.2.3。[升级与回退决策](adr/0001-in-place-rust-upgrade.md)
 - 保留现有页面结构和操作流程。控件、排版与视觉按 CPUI 重做，沿用用户熟悉的导航、表格选择、预览和确认行为。[现行使用说明](../使用说明.md)
-- 普通启动继续由当前账号申请管理员权限，演示模式保持免提权。提权和计划任务继续核对账号 SID。[权限决策](adr/0002-retain-launch-elevation.md)
+- v0.5.0 默认使用普通权限，系统变量写入、受保护的登录任务和原地更新按需申请权限。提权和计划任务继续核对账号 SID。[权限决策](adr/0003-on-demand-elevation.md)
 - 主变量表使用紧邻表头的工具栏承载三态全选框。保留半选提示、Ctrl+A、仅全选当前筛选结果和现有多选操作。
 - 先交付纯模拟的便携预览包，再在隔离的 Windows 测试环境验收候选版的真实写入、覆盖升级、登录自启和回退。
 - 首个正式包发布与验收范围为 Windows 10/11 x64，构建目标为 `x86_64-pc-windows-msvc`。现行 WPF 包使用 AnyCPU 构建。[现行构建脚本](../build.ps1)
@@ -52,7 +52,7 @@ SwitchEnvVar 将迁为一个面向 Windows 10/11 x64 的 Rust 便携程序。CPU
 
 ## Windows 运行方式
 
-沿用 `SwitchEnv.exe`、相邻 `data`、`--data-dir`、`--demo`、`--startup`、`--expected-user-sid` 及现有计划任务的路径和参数协议。普通启动继续请求当前账号提权，读取数据前核对 SID。继续区分 Windows 会话、账号和数据目录，兼容旧版实例互斥与“请求显示／已显示”事件。重复自启静默退出，手动重复启动唤回现有窗口。原路径任务继续使用 `SwitchEnv.Startup.<SID>`、交互式令牌与最高可用权限，旧 Run 项只在匹配且任务注册成功后迁移。覆盖升级和回退均先退出当前实例，再在相同目录启动替换后的程序。[启动入口](../App.cs) · [实例协议](../InstanceActivation.cs) · [自启任务](../WindowsStartup.cs)
+沿用 `SwitchEnv.exe`、相邻 `data`、`--data-dir`、`--demo`、`--startup`、`--expected-user-sid` 及现有计划任务的路径和参数协议。普通启动读取独立的 `settings.json` 并核对 SID。继续区分 Windows 会话、账号和数据目录，兼容旧版实例互斥与“请求显示／已显示”事件。重复自启静默退出，手动重复启动唤回现有窗口。原路径任务继续使用 `SwitchEnv.Startup.<SID>`、交互式令牌与普通运行级别，旧 Run 项只在匹配且任务注册成功后迁移。覆盖升级和回退均先退出当前实例，再在相同目录启动替换后的程序。[启动入口](../App.cs) · [实例协议](../InstanceActivation.cs) · [自启任务](../WindowsStartup.cs)
 
 建议主窗口由 CPUI 管理。Win32 隐藏顶层窗口持有 `Shell_NotifyIconW` 回调并处理 `TaskbarCreated`，用于 Explorer 重建后的图标恢复。托盘消息和单实例事件进队列，通过 CPUI `Waker` 唤起 UI 线程。系统关闭事件被拦截时，CPUI 安排重绘，应用需显式唤醒 `App::update` 执行待处理的隐藏动作。关闭与最小化进入托盘，托盘切换配置组时打开窗口并进入同一个预览流程，退出菜单结束进程并保留已生效的配置。后台唤回以窗口显示为应答条件，前台焦点仍受 Windows 限制。把“新建终端”保留为使用当前环境块打开 PowerShell 的既有入口，同时保留环境变更广播。[事件循环源码](https://github.com/DEEIX-AI/cpui/blob/v0.2.0/crates/cpui/src/app/runner.rs) · [Windows 托盘通知](https://learn.microsoft.com/en-us/windows/win32/shell/taskbar#taskbar-creation-notification) · [Windows 前台窗口规则](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow) · [注册表与终端实现](../WindowsEnvironment.cs)
 
@@ -89,7 +89,7 @@ cargo build --locked --features windows-integration --target x86_64-pc-windows-m
 
 ## 通过 GitHub Releases 检查更新
 
-Rust 正式程序启动后在后台检查 GitHub Releases，首次检查延迟约 15 至 45 秒，成功后每 24 小时检查一次。网络异常时后台一小时后再检查。GitHub 限流时使用响应给出的重试时间。主窗口的「使用帮助」显示当前版本，可以手动检查和打开对应的 GitHub 发布页。只提示比当前版本新的已发布正式版，且该版本须上传匹配的 Windows x64 便携包。
+Rust 正式程序启动后在后台检查 GitHub Releases，首次检查延迟约 15 至 45 秒，成功后每 24 小时检查一次。网络异常时后台一小时后再检查。GitHub 限流时使用响应给出的重试时间。主窗口的「设置」显示当前版本，可以手动检查和打开对应的 GitHub 发布页。只提示比当前版本新的已发布正式版，且该版本须上传匹配的 Windows x64 便携包。
 
 在 PowerShell 执行 `./package-rust-release.ps1`，会生成 `dist/SwitchEnvVar-<版本>-windows-x64-portable.zip`，包含 `SwitchEnv.exe` 和许可证。GitHub Actions 会在主分支与合并请求上执行常规检查、Windows 文件权限验证和跨语言存储兼容测试。推送与 Cargo 版本一致的 `v<版本>` 标签后会额外打包并创建签名草稿。手动运行分支工作流可以验证打包，手动选择版本标签则会进入草稿流程。[打包脚本](../package-rust-release.ps1) · [发布工作流](../.github/workflows/rust-release.yml)
 

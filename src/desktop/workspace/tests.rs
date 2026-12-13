@@ -139,11 +139,16 @@ impl Drop for Harness {
 
 #[cfg(feature = "windows-integration")]
 #[test]
-fn help_checks_for_updates_and_surfaces_a_release_without_opening_it() {
+fn settings_consolidate_startup_help_and_signed_updates() {
     let mut harness = Harness::new();
     harness.target = Offscreen::new(880., 480., 1.).unwrap();
     harness.frame();
     assert!(harness.displays(&format!("v{}", crate::desktop::VERSION)));
+    assert!(!harness.has_control(Role::Button, "使用帮助"));
+    harness.click("设置", |r| r == Role::Link);
+    harness.frame();
+    assert!(harness.displays("开机自启"));
+    assert!(harness.displays("始终以管理员身份运行"));
     harness.button("使用帮助");
     harness.frame();
     assert!(!harness.has_control(Role::Button, "检查更新"));
@@ -156,7 +161,6 @@ fn help_checks_for_updates_and_surfaces_a_release_without_opening_it() {
             let _ = wake.send(());
         }),
     ));
-    harness.button("使用帮助");
     harness.frame();
     harness.button("检查更新");
     completion
@@ -166,10 +170,7 @@ fn help_checks_for_updates_and_surfaces_a_release_without_opening_it() {
     harness.frame();
     assert!(harness.has_control(Role::Button, "打开 GitHub 发布页"));
     harness.assert_button_visible("下载并安装");
-    harness.assert_button_visible("关闭");
-    harness.button("关闭");
-    harness.frame();
-    assert!(harness.has_control(Role::Button, "使用帮助 · 有新版本"));
+    assert!(harness.has_control(Role::Link, "设置 · 有新版本"));
 }
 
 #[test]

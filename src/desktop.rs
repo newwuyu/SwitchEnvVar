@@ -132,6 +132,18 @@ impl App for Desktop {
             return;
         }
 
+        #[cfg(feature = "windows-integration")]
+        if let Some(event) = &self.workspace.ordinary_ready {
+            use std::os::windows::io::AsRawHandle;
+            if !self.tray.as_ref().is_some_and(Tray::has_icon)
+                || unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()) }
+                    == 0
+            {
+                app.quit();
+                return;
+            }
+        }
+
         if std::mem::take(&mut self.hide_on_close) {
             app.hide_window(Window::MAIN);
         }

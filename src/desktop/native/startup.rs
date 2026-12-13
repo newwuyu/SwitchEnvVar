@@ -28,6 +28,7 @@ pub(in crate::desktop) struct Startup {
     working_directory: String,
     args: String,
     legacy_command: String,
+    data: String,
 }
 
 impl Startup {
@@ -46,6 +47,7 @@ impl Startup {
         Ok(Self {
             name: format!("SwitchEnv.Startup.{sid}"),
             args: format!("{legacy_args} --expected-user-sid {}", quote(&sid)?),
+            data,
             legacy_command: format!("{} {legacy_args}", quote(&program)?),
             sid,
             executable: program,
@@ -60,18 +62,29 @@ impl Startup {
 
     pub(in crate::desktop) fn set_enabled(&self, enabled: bool) -> Result<()> {
         if !elevated() {
-            return Err(invalid("设置登录自启需要管理员权限。"));
+            super::bootstrap::run_action(
+                &std::env::current_exe()?,
+                &[
+                    "--manage-login".into(),
+                    self.sid.clone(),
+                    self.data.clone(),
+                    enabled.to_string(),
+                ],
+                "未能修改登录任务，请检查当前账号和程序路径。",
+            )?;
+            if self.enabled()? != enabled {
+                return Err(invalid("登录任务状态与请求不符。"));
+            }
+            return Ok(());
         }
         let (_apartment, folder) = open_folder()?;
         let previous = read(&folder, &self.name)?;
+        if previous.as_ref().is_some_and(|(_, xml)| !self.matches(xml)) {
+            return Err(invalid("已有登录任务不属于当前安装，请先核对原程序路径。"));
+        }
         if enabled {
             self.register(&folder, &self.xml())?;
-        } else if let Some((_, xml)) = &previous {
-            if !self.matches(xml) {
-                return Err(invalid(
-                    "登录任务属于其他 SwitchEnvVar 目录，请在对应版本中关闭。",
-                ));
-            }
+        } else if previous.is_some() {
             delete(&folder, &self.name)?;
         }
         if let Err(error) = self.remove_legacy() {
@@ -91,7 +104,39 @@ impl Startup {
         Ok(())
     }
 
+    /// Changing an existing login task is part of the in-place handoff. If
+    /// Explorer cannot start the ordinary desktop, retain the old task for rollback.
+    pub(super) fn migrate_and_launch(&self, launch: impl FnOnce() -> Result<()>) -> Result<()> {
+        let (_apartment, folder) = open_folder()?;
+        let old = read(&folder, &self.name)?.and_then(|(enabled, xml)| {
+            (enabled && self.matches(&xml) && xml.contains("HighestAvailable")).then_some(xml)
+        });
+        self.migrate_legacy()?;
+        let result = launch();
+        if result.is_err()
+            && let Some(xml) = old
+            && let Some((true, current)) = read(&folder, &self.name)?
+            && self.matches(&current)
+            && !current.contains("HighestAvailable")
+        {
+            self.register(&folder, &xml)?;
+        }
+        result
+    }
+
     pub(super) fn migrate_legacy(&self) -> Result<()> {
+        let (_apartment, folder) = open_folder()?;
+        if let Some((true, xml)) = read(&folder, &self.name)?
+            && self.matches(&xml)
+            && xml.contains("HighestAvailable")
+        {
+            if !elevated() {
+                return Err(invalid(
+                    "旧登录任务仍以管理员身份启动，请在设置中重新设置开机自启。",
+                ));
+            }
+            return self.set_enabled(true);
+        }
         let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, LEGACY_RUN, KEY_QUERY_VALUE)? else {
             return Ok(());
         };
@@ -101,6 +146,11 @@ impl Startup {
         let (_apartment, folder) = open_folder()?;
         if read(&folder, &self.name)?.is_some_and(|(_, xml)| !self.matches(&xml)) {
             return Err(invalid("旧 Run 登录项仍保留，已有登录任务属于其他目录。"));
+        }
+        if !elevated() {
+            return Err(invalid(
+                "检测到旧登录项，请在设置中开启开机自启以完成升级。",
+            ));
         }
         self.set_enabled(true)
     }
@@ -165,7 +215,10 @@ impl Startup {
         };
         same_user(text(principal, "UserId"), &self.sid)
             && same_user(text(trigger, "UserId"), &self.sid)
-            && text(principal, "RunLevel") == "HighestAvailable"
+            && matches!(
+                text(principal, "RunLevel"),
+                "LeastPrivilege" | "HighestAvailable" | ""
+            )
             && text(principal, "LogonType") == "InteractiveToken"
             && text(trigger, "Enabled") != "false"
             && same_text(text(action, "Command"), &self.executable)
@@ -181,9 +234,9 @@ impl Startup {
         format!(
             concat!(
                 r#"<Task version="1.2" xmlns="{ns}">"#,
-                "<RegistrationInfo><Description>SwitchEnv：当前账号登录后以管理员权限驻留托盘。</Description></RegistrationInfo>",
+                "<RegistrationInfo><Description>SwitchEnvVar 登录后驻留托盘，启动权限由应用设置决定。</Description></RegistrationInfo>",
                 "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>",
-                r#"<Principals><Principal id="Owner"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>"#,
+                r#"<Principals><Principal id="Owner"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"#,
                 "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
                 "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable>",
                 "<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>",
@@ -325,7 +378,9 @@ mod tests {
             r#"--startup --data-dir "D:\\" --expected-user-sid "S-1-5-21-123""#
         );
         assert!(task.matches(&task.xml()));
-        assert!(!task.matches(&task.xml().replace("HighestAvailable", "LeastPrivilege")));
+        assert!(task.xml().contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(task.matches(&task.xml().replace("LeastPrivilege", "HighestAvailable")));
+        assert!(!task.matches(&task.xml().replace("LeastPrivilege", "Unknown")));
         assert!(!task.matches(&task.xml().replace("SwitchEnv.exe", "elsewhere.exe")));
         assert!(task.xml().contains("<Delay>PT5S</Delay>"));
         let adjacent = Startup::new(
