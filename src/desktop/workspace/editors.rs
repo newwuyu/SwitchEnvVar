@@ -91,86 +91,105 @@ impl EntryEditor {
             "添加变量"
         };
         let mut description = self.entry.description.clone().unwrap_or_default();
+        let available_height = ui.window_size().1 - if self.error.is_empty() { 165. } else { 205. };
+        let desired_height = if self.description_only {
+            99.
+        } else if self.group.is_some() {
+            444.
+        } else {
+            372.
+        };
+        let body_height = available_height.min(desired_height).max(96.);
         let submit = ui
             .dialog(VARIABLE_EDITOR)
             .title(title)
             .children(|ui| {
-                if self.description_only {
-                    ui.text(format_args!(
-                        "{} · {}",
-                        self.entry.name,
-                        super::scope_name(self.entry.scope)
-                    ));
-                } else {
-                    ui.field("变量名称").children(|ui| {
-                        let input = ui
-                            .text_input(&mut self.entry.name)
-                            .w_fill()
-                            .mono()
-                            .autofocus();
-                        if fixed_key {
-                            input.read_only();
+                ui.scroll().w_fill().h(body_height).children(|ui| {
+                    ui.column().w_fill().gap(12).children(|ui| {
+                        if self.description_only {
+                            ui.text(format_args!(
+                                "{} · {}",
+                                self.entry.name,
+                                super::scope_name(self.entry.scope)
+                            ));
                         } else {
-                            input.response();
-                        }
-                    });
-                    let scopes = [
-                        (USER, "用户变量 · 当前账号"),
-                        (SYSTEM, "系统变量 · 所有账号"),
-                    ];
-                    ui.field("作用范围").children(|ui| {
-                        ui.select(&mut self.entry.scope, &scopes)
-                            .w_fill()
-                            .disabled(fixed_key);
-                    });
-                    if self.group.is_some() {
-                        let modes = [
-                            (Mode::Set, "设置值"),
-                            (Mode::Prepend, "前置列表"),
-                            (Mode::Append, "追加列表"),
-                            (Mode::Delete, "删除变量"),
-                        ];
-                        ui.field("应用方式").children(|ui| {
-                            ui.select(&mut self.entry.mode, &modes).w_fill();
-                        });
-                    }
-                    if self.entry.mode != Mode::Delete {
-                        ui.row()
-                            .w_fill()
-                            .items_center()
-                            .justify_between()
-                            .children(|ui| {
-                                ui.text("变量值");
-                                if ui.button("逐项编辑列表").ghost().clicked() {
-                                    self.path = Some(PathEditor::new(&self.entry.value));
-                                    ui.open_dialog(PATH_EDITOR);
+                            ui.field("变量名称").children(|ui| {
+                                let input = ui
+                                    .text_input(&mut self.entry.name)
+                                    .w_fill()
+                                    .mono()
+                                    .autofocus();
+                                if fixed_key {
+                                    input.read_only();
+                                } else {
+                                    input.response();
                                 }
                             });
-                        ui.text_input(&mut self.entry.value)
-                            .multiline(3)
-                            .mono()
-                            .aria_label("变量值")
-                            .w_fill();
-                        let mut expanded = self.entry.kind == EXPAND_STRING;
-                        if ui
-                            .checkbox(&mut expanded, "展开 %变量名% 引用（REG_EXPAND_SZ）")
-                            .changed()
-                        {
-                            self.entry.kind = if expanded { EXPAND_STRING } else { STRING };
+                            let scopes = [
+                                (USER, "用户变量 · 当前账号"),
+                                (SYSTEM, "系统变量 · 所有账号"),
+                            ];
+                            ui.field("作用范围").children(|ui| {
+                                ui.select(&mut self.entry.scope, &scopes)
+                                    .w_fill()
+                                    .disabled(fixed_key);
+                            });
+                            if self.group.is_some() {
+                                let modes = [
+                                    (Mode::Set, "设置值"),
+                                    (Mode::Prepend, "前置列表"),
+                                    (Mode::Append, "追加列表"),
+                                    (Mode::Delete, "删除变量"),
+                                ];
+                                ui.field("应用方式").children(|ui| {
+                                    ui.select(&mut self.entry.mode, &modes).w_fill();
+                                });
+                            }
+                            if self.entry.mode != Mode::Delete {
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .children(|ui| {
+                                        ui.text("变量值");
+                                        if ui.button("逐项编辑列表").ghost().clicked() {
+                                            self.path = Some(PathEditor::new(&self.entry.value));
+                                            ui.open_dialog(PATH_EDITOR);
+                                        }
+                                    });
+                                ui.text_input(&mut self.entry.value)
+                                    .multiline(3)
+                                    .mono()
+                                    .aria_label("变量值")
+                                    .w_fill();
+                                let mut expanded = self.entry.kind == EXPAND_STRING;
+                                if ui
+                                    .checkbox(&mut expanded, "展开 %变量名% 引用（REG_EXPAND_SZ）")
+                                    .changed()
+                                {
+                                    self.entry.kind = if expanded { EXPAND_STRING } else { STRING };
+                                }
+                            }
                         }
-                    }
-                }
-                ui.field("变量描述（可选）").children(|ui| {
-                    ui.text_input(&mut description).w_fill();
+                        ui.field("变量描述（可选）").children(|ui| {
+                            ui.text_input(&mut description).w_fill();
+                        });
+                    });
                 });
                 if !self.error.is_empty() {
-                    ui.text(&self.error);
+                    ui.text(&self.error)
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&self.error);
                 }
                 editor_buttons(ui, VARIABLE_EDITOR, "保存")
             })
             .unwrap_or(false);
-        self.entry.description =
-            (!description.trim().is_empty()).then(|| description.trim().to_owned());
+        self.entry.description = if submit {
+            (!description.trim().is_empty()).then(|| description.trim().to_owned())
+        } else {
+            (!description.is_empty()).then_some(description)
+        };
         if let Some(path) = &mut self.path {
             if let Some(value) = path.show(ui) {
                 self.entry.value = value;

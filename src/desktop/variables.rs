@@ -91,6 +91,7 @@ impl VariableTable {
         ui: &mut Ui<'_>,
         variables: &[Row],
         can_change: bool,
+        empty_message: &str,
     ) -> Option<TableAction> {
         let query = self.search.trim().to_lowercase();
         let mut visible: Vec<_> = variables
@@ -151,21 +152,35 @@ impl VariableTable {
                 .muted();
             });
         if visible.is_empty() {
-            ui.text("没有匹配的变量").muted();
+            ui.text(if query.is_empty() {
+                empty_message
+            } else {
+                "没有匹配的变量，请调整搜索词或筛选条件。"
+            })
+            .muted();
             return None;
         }
 
+        let compact = ui.window_size().0 < 1020.;
         let columns = [
             TableColumn::new("选择").w(44),
-            TableColumn::new("变量").w(156).sortable(),
+            TableColumn::new("变量")
+                .w(if compact { 132 } else { 160 })
+                .sortable(),
             TableColumn::new("值").w_fill(),
             TableColumn::new("范围").w(56),
-            TableColumn::new("应用方式 / 来源").w(122),
-            TableColumn::new("描述").w(90),
+            TableColumn::new(if compact {
+                "来源"
+            } else {
+                "应用方式 / 来源"
+            })
+            .w(if compact { 80 } else { 124 }),
+            TableColumn::new("描述").w(114),
         ];
+        let columns = if compact { &columns[..5] } else { &columns[..] };
         let mut checkbox_change = None;
         let response = ui.key(&keys, |ui| {
-            ui.table(&columns, visible.len())
+            ui.table(columns, visible.len())
                 .h_fill()
                 .row_height(34)
                 .sort(&mut self.sort)
@@ -187,7 +202,18 @@ impl VariableTable {
                     line.text(&row.value);
                     line.text(scope_name(row.scope)).muted();
                     line.text(&row.detail);
-                    line.text(&row.description).muted();
+                    if !compact {
+                        line.text(&row.description).muted();
+                    }
+                    line.tooltip(format_args!(
+                        "{}（{}）\n{}\n{}{}{}",
+                        row.name,
+                        scope_name(row.scope),
+                        row.value,
+                        row.detail,
+                        if row.description.is_empty() { "" } else { "\n" },
+                        row.description
+                    ));
                 })
         });
 

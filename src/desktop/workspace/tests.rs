@@ -99,6 +99,36 @@ impl Harness {
             .iter()
             .any(|(_, node)| node.role() == role && node.label() == Some(label))
     }
+
+    fn displays(&self, text: &str) -> bool {
+        self.context.accessibility().nodes.iter().any(|(_, node)| {
+            node.label()
+                .into_iter()
+                .chain(node.value())
+                .any(|label| label.contains(text))
+        })
+    }
+
+    fn assert_button_visible(&self, label: &str) {
+        let snapshot = self.target.snapshot();
+        let bounds = self
+            .context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        assert!(
+            bounds.x0 >= 0.
+                && bounds.y0 >= 0.
+                && bounds.x1 <= f64::from(snapshot.width)
+                && bounds.y1 <= f64::from(snapshot.height)
+                && bounds.width() > 0.
+                && bounds.height() > 0.,
+            "{label} {bounds:?}"
+        );
+    }
 }
 
 impl Drop for Harness {
@@ -111,6 +141,9 @@ impl Drop for Harness {
 #[test]
 fn help_checks_for_updates_and_surfaces_a_release_without_opening_it() {
     let mut harness = Harness::new();
+    harness.target = Offscreen::new(880., 480., 1.).unwrap();
+    harness.frame();
+    assert!(harness.displays(concat!("v", env!("CARGO_PKG_VERSION"))));
     harness.button("使用帮助");
     harness.frame();
     assert!(!harness.has_control(Role::Button, "检查更新"));
@@ -132,7 +165,8 @@ fn help_checks_for_updates_and_surfaces_a_release_without_opening_it() {
     harness.app.0.receive_update_result();
     harness.frame();
     assert!(harness.has_control(Role::Button, "打开 GitHub 发布页"));
-    assert!(harness.has_control(Role::Button, "下载并安装"));
+    harness.assert_button_visible("下载并安装");
+    harness.assert_button_visible("关闭");
     harness.button("关闭");
     harness.frame();
     assert!(harness.has_control(Role::Button, "使用帮助 · 有新版本"));
@@ -531,4 +565,66 @@ fn row_selection_survives_a_case_change_but_not_a_scope_change() {
     h.app.0.session.snapshot.put(value);
     h.frame();
     assert_eq!(h.app.0.table.selected(&h.app.0.rows()).count(), 0);
+}
+
+#[test]
+fn minimum_size_keeps_editor_and_preview_actions_in_view() {
+    for scale in [1., 1.5] {
+        let mut h = Harness::new();
+        h.target = Offscreen::new(880., 480., scale).unwrap();
+        h.app.0.page = Page::Profile(h.app.0.session.state.profiles[0].id.clone());
+        h.frame();
+        h.frame();
+        h.button("添加变量");
+        h.frame();
+        h.assert_button_visible("取消");
+        h.assert_button_visible("保存");
+        h.button("取消");
+        h.frame();
+        h.button("启用配置组");
+        h.frame();
+        h.assert_button_visible("确认应用");
+        h.assert_button_visible("取消");
+    }
+}
+
+#[test]
+fn preview_explains_type_only_and_management_only_changes() {
+    let mut h = Harness::new();
+    h.click("选择 用户 JAVA_HOME", |role| role == Role::CheckBox);
+    h.frame();
+    h.button("编辑");
+    h.frame();
+    h.click("展开 %变量名% 引用（REG_EXPAND_SZ）", |role| {
+        role == Role::CheckBox
+    });
+    h.frame();
+    h.button("保存");
+    h.frame();
+    assert!(h.displays("REG_SZ → REG_EXPAND_SZ"));
+    h.button("取消");
+    h.frame();
+    let variable = h.app.0.session.snapshot.get("LANG", USER);
+    h.app
+        .0
+        .session
+        .update_state(|state| {
+            state.profiles[0].entries = vec![Entry {
+                scope: USER,
+                name: variable.name,
+                value: variable.value,
+                kind: variable.kind,
+                mode: Mode::Set,
+                description: None,
+            }];
+            Ok(())
+        })
+        .unwrap();
+    h.app
+        .0
+        .request_tray_change(Some(h.persisted().profiles[0].id.clone()));
+    h.frame();
+    h.frame();
+    assert!(h.displays("本机 → Java 工具链"));
+    assert!(h.displays("涉及 1 个变量"));
 }

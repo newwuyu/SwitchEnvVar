@@ -531,6 +531,37 @@ impl State {
         self.history.iter().find(|item| item.has_effect())
     }
 
+    pub(crate) fn needs_apply(&self, profile: &Profile) -> bool {
+        self.groups()
+            .iter()
+            .find(|group| group.profile_id == profile.id)
+            .is_some_and(|group| {
+                group.entries().len() != profile.entries.len()
+                    || !group
+                        .entries()
+                        .iter()
+                        .zip(&profile.entries)
+                        .all(|(a, b)| a.same_operation(b))
+            })
+    }
+
+    pub(crate) fn external_changes(&self, snapshot: &Snapshot) -> usize {
+        let mut seen = BTreeSet::new();
+        self.groups()
+            .iter()
+            .rev()
+            .flat_map(|group| &group.applied)
+            .filter(|value| {
+                let key = value.key();
+                let differs = snapshot
+                    .0
+                    .get(&key)
+                    .map_or(value.exists, |actual| !actual.same_value(value));
+                seen.insert(key) && differs
+            })
+            .count()
+    }
+
     pub fn create_profile(&mut self, name: &str, note: &str) -> Result<String> {
         let name = profile_name(name)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
