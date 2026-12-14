@@ -35,17 +35,26 @@ jobs:
       - name: Verify C# and Rust storage compatibility
         shell: pwsh
         run: ./test-rust-store-compat.ps1
-      - name: Build portable package
+      - name: Build Windows installer and portable packages
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
           ./package-rust-release.ps1 -Tag $tag
+      - name: Verify installation, permissions, conversion and uninstallation
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./installer/test-install.ps1
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
-          name: windows-x64-portable
-          path: dist/SwitchEnvVar-*-windows-x64-portable.zip
+          name: windows-x64
+          path: |
+            dist/SwitchEnvVar-*-windows-x64-portable.zip
+            dist/SwitchEnvVar-Portable-x64.zip
+            dist/SwitchEnvVar-Setup-x64.exe
           if-no-files-found: error
 
   draft:
@@ -57,7 +66,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: windows-x64-portable
+          name: windows-x64
           path: dist
       - name: Sign stable update files
         if: ${{ !contains(github.ref_name, '-') }}
@@ -112,7 +121,11 @@ jobs:
             echo "The portable package does not match the release tag."
             exit 1
           fi
-          sha256sum "${packages[0]}" > release-checksum.txt
+          setup=dist/SwitchEnvVar-Setup-x64.exe
+          portable=dist/SwitchEnvVar-Portable-x64.zip
+          test -s "$setup"
+          cmp "$portable" "${packages[0]}"
+          sha256sum "$setup" "$portable" > release-checksum.txt
           flags=()
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
           signed=(dist/SwitchEnvVar-update-windows-x64.*)
@@ -125,5 +138,5 @@ jobs:
             cmp dist/SwitchEnv.exe dist/SwitchEnvVar-update-windows-x64.exe
             manual=(dist/SwitchEnv.exe)
           fi
-          gh release create "$TAG" "${manual[@]}" "${packages[0]}" "${signed[@]}" --verify-tag --draft "${flags[@]}" \
+          gh release create "$TAG" "$setup" "$portable" "${manual[@]}" "${packages[0]}" "${signed[@]}" --verify-tag --draft "${flags[@]}" \
             --title "SwitchEnvVar ${TAG#v}" --notes-file release-checksum.txt

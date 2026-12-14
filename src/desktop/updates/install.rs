@@ -132,6 +132,7 @@ fn unsupported_path() -> io::Error {
 
 pub(super) fn preflight(data: &Path) -> io::Result<()> {
     let layout = Layout::for_application(&std::env::current_exe()?)?;
+    native::installation::require_installed(&layout.executable)?;
     if !native::is_elevated() {
         // The elevated copy will validate and write its own protected work area.
         // Checking that area here could hide the UAC action from a read-only user.
@@ -157,6 +158,9 @@ pub(super) fn stage(
 ) -> Result<()> {
     package.verify(version)?;
     let layout = Layout::for_application(&std::env::current_exe()?)?;
+    if !fixture {
+        native::installation::require_installed(&layout.executable)?;
+    }
     if !fixture && !native::is_elevated() {
         return stage_with_consent(&layout, version, package, data);
     }
@@ -216,6 +220,7 @@ fn elevated_stage(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> Re
         return Err(unsupported_path().into());
     }
     let layout = Layout::for_application(&std::env::current_exe()?)?;
+    native::installation::require_installed(&layout.executable)?;
     let package = Package::read(&transfer_directory(token))?;
     package.verify(&version)?;
     stage_verified(&layout, &version, &package, &data, false, parent)
@@ -426,6 +431,9 @@ pub(in crate::desktop) fn dispatch() -> Option<Result<()>> {
             process_image(parent.as_ref().ok_or_else(unsupported_path)?)?
         };
         let layout = Layout::for_runner(&runner, &application)?;
+        if version.is_some() && !fixture {
+            native::installation::require_installed(&layout.executable)?;
+        }
         let _guard = layout.trusted(fixture)?;
         let runner_hash = hash(&runner)?;
         if version.is_some() {
@@ -486,7 +494,17 @@ fn run_helper(
     };
     let failed = outcome.is_err();
     let message = match outcome {
-        Ok(()) => format!("已更新到 v{}。", version.expect("installed version")),
+        Ok(()) => {
+            let version = version.expect("installed version");
+            if !fixture
+                && native::installation::record_version(&layout.executable, &version.to_string())
+                    .is_err()
+            {
+                format!("已更新到 v{version}。Windows 应用列表的版本号未能同步。")
+            } else {
+                format!("已更新到 v{version}。")
+            }
+        }
         Err(error) => {
             let recovered = if let Some(transaction) = read_json(&journal)? {
                 restore(&layout, &transaction).map(|()| "已恢复上一版")
@@ -520,6 +538,9 @@ fn run_helper(
 }
 
 fn replace_and_probe(layout: &Layout, data: &Path, version: &Version, fixture: bool) -> Result<()> {
+    if !fixture {
+        native::installation::require_installed(&layout.executable)?;
+    }
     check_data(data)?;
     let package = Package::read(&layout.scratch)?;
     package.verify(version)?;

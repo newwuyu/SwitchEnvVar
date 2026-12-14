@@ -181,6 +181,7 @@ fn settings_consolidate_startup_help_and_signed_updates() {
         cpui::Waker::new(move || {
             let _ = wake.send(());
         }),
+        crate::desktop::native::installation::Edition::Installed,
     ));
     harness.frame();
     harness.button("检查更新");
@@ -192,6 +193,36 @@ fn settings_consolidate_startup_help_and_signed_updates() {
     assert!(harness.has_control(Role::Button, "打开 GitHub 发布页"));
     harness.assert_button_visible("下载并安装");
     assert!(harness.has_control(Role::Link, "设置 · 有新版本"));
+}
+
+#[cfg(feature = "windows-integration")]
+#[test]
+fn portable_shows_manual_downloads_without_preflight_or_install() {
+    let mut h = Harness::new();
+    h.target = Offscreen::new(880., 480., 1.).unwrap();
+    let (wake, completion) = std::sync::mpsc::channel();
+    h.app.0.enable_updates(h.directory.clone());
+    h.app.0.updates = Some(crate::desktop::updates::mock_available_check(
+        cpui::Waker::new(move || {
+            let _ = wake.send(());
+        }),
+        crate::desktop::native::installation::Edition::Portable,
+    ));
+    h.frame();
+    h.click("设置", |r| r == Role::Link);
+    h.frame();
+    assert!(h.displays("便携版"));
+    h.button("检查更新");
+    completion
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(!h.app.0.receive_update_result());
+    h.frame();
+    h.assert_button_visible("前往下载");
+    h.assert_button_visible("下载安装版");
+    assert!(!h.has_control(Role::Button, "下载并安装"));
+    assert!(!h.displays("本机暂时无法自动安装"));
+    assert!(!h.directory.join(".switchenv-update").exists());
 }
 
 #[test]

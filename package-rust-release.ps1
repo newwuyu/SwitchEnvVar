@@ -18,6 +18,9 @@ try {
     $null = New-Item -ItemType Directory -Path $output -Force
     $archive = Join-Path $output "SwitchEnvVar-$version-windows-x64-portable.zip"
     Compress-Archive -LiteralPath $executable,(Join-Path $PSScriptRoot 'LICENSE') -DestinationPath $archive -Force
+    Copy-Item -LiteralPath $archive -Destination (Join-Path $output 'SwitchEnvVar-Portable-x64.zip') -Force
+    & (Join-Path $PSScriptRoot 'installer\build.ps1') -Executable $executable -Version $version -OutputDirectory $output
+    if ($LASTEXITCODE -ne 0) { throw 'Setup packaging failed.' }
     $archive
 } finally {
     Pop-Location

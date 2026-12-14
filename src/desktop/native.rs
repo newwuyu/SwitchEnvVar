@@ -1,4 +1,5 @@
 mod bootstrap;
+pub(super) mod installation;
 mod registry;
 mod relaunch;
 mod startup;
@@ -387,6 +388,19 @@ fn run_fixture(args: &Arguments, executable: &Path, root: &Path) -> Result<(), B
 }
 
 pub fn run_candidate() -> std::process::ExitCode {
+    // Non-interactive checks for packaging and upgrade acceptance. These must
+    // never create data, launch the desktop or request elevation.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-installation"))
+    {
+        return match std::env::current_exe().and_then(|exe| {
+            installation::require_installed(&exe)?;
+            let _guard = install::pin_data_setup(&exe)?;
+            Ok(())
+        }) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     if let Some(result) = privileged_action() {
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
