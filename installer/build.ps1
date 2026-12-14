@@ -25,8 +25,9 @@ try {
     $iscc=Join-Path $dir 'tools\ISCC.exe'
     $source=(Resolve-Path -LiteralPath $Executable).Path
     $hash=(Get-FileHash -LiteralPath $source).Hash
+    $numericVersion=($Version -split '-',2)[0]
     $script=Join-Path $PSScriptRoot 'SwitchEnvVar.iss'
-    & $iscc '/Qp' "/DAppVersion=$Version" "/DAppExe=$source" "/DPayloadHash=$hash" "/DChineseMessages=$language" "/O$OutputDirectory" $script
+    & $iscc '/Qp' "/DAppVersion=$Version" "/DNumericVersion=$numericVersion" "/DAppExe=$source" "/DPayloadHash=$hash" "/DChineseMessages=$language" "/O$OutputDirectory" $script
     if ($LASTEXITCODE){throw "Inno Setup compilation failed with exit code $LASTEXITCODE"}
     $out=Join-Path $OutputDirectory 'SwitchEnvVar-Setup-x64.exe'
     if(!(Test-Path -LiteralPath $out)){throw 'Missing installer.'}

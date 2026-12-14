@@ -17,6 +17,8 @@ cargo test --locked --features windows-integration --target x86_64-pc-windows-ms
 
 修改更新器时，请额外运行 `.\test-rust-updater.ps1 -ApplicationName 'SwitchEnvVar-update-windows-x64.exe'` 和 `.\test-rust-updater.ps1 -ApplicationName '开发环境 [Java] & 工具 (1).EXE'`。测试目录包含另一份相同的程序，覆盖和恢复都只能修改启动时的原文件。
 
+修改 Windows 安装或分发时请阅读[安装包说明](installer/README.md)。构建不执行安装程序。真实安装、覆盖和卸载测试仅在一次性的 GitHub 托管 Windows 运行机上执行。
+
 原 C# 版本仍可使用 `.\build.ps1` 和 `.\test.ps1` 验证，托盘唤回测试为 `.\test-reopen.ps1`。
 
 如果改动涉及变量状态，请在描述中说明对用户变量和系统变量的影响，以及如何恢复原值。开发和验证细节见[开发指南](docs/development.md)。

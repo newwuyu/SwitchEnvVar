@@ -95,6 +95,8 @@ Rust 正式程序启动后在后台检查 GitHub Releases，首次检查延迟�
 
 发布者在 GitHub 仓库变量 `SWITCHENV_UPDATE_PUBLIC_KEY` 中配置 Ed25519 公钥的 32 字节小写十六进制值，并在 Actions 密钥 `SWITCHENV_UPDATE_SIGNING_KEY` 中配置对应的 PEM 私钥。构建只接收公钥。稳定版发布任务用私钥签署清单，附上清单、签名和从便携包取出的 `SwitchEnv.exe`。客户端发现三项附件后显示「下载并安装」，在替换前校验清单签名、目标平台、大小、版本和 EXE 的 SHA-256。已有客户端只信任其构建时内置的发布公钥。
 
+从 v0.6.0 开始，首选下载为 `SwitchEnvVar-Setup-x64.exe` 与 `SwitchEnvVar-Portable-x64.zip`。前者由 Inno Setup 包装同一份 EXE，后者与版本化 ZIP 完全相同。应用以 Windows 机器级安装登记和当前 EXE 路径判断运行方式。便携版仅提供手动下载，安装版额外经过原有权限、签名和回退检查。构建及隔离验收见[安装包说明](../installer/README.md)。
+
 自 v0.5.2 起，稳定版还提供手动下载用的 `SwitchEnv.exe`。它与便携包内的主程序、旧地址 `SwitchEnvVar-update-windows-x64.exe` 三者逐字节相同。保留旧附件名及对应的 JSON、SIG，已有客户端仍使用原下载协议。
 
 更新助手在主程序退出前，通过 Windows 进程句柄读取实际 EXE 路径，核对安装目录与助手副本的摘要，再用同一个句柄等待程序退出。事务日志保存文件名，仅用于核对目标。缺少文件名的旧日志只匹配 `SwitchEnv.exe`。助手不会按文件名扫描目录或用日志里的路径选择覆盖目标。
