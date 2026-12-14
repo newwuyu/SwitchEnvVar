@@ -1,6 +1,6 @@
 # SwitchEnvVar · Windows 环境变量管理与切换
 
-**[下载最新正式版 · Windows x64 便携包](https://github.com/newwuyu/SwitchEnvVar/releases/latest)** · [历史版本](https://github.com/newwuyu/SwitchEnvVar/releases) · [使用说明](使用说明.md) · [版本记录](CHANGELOG.md)
+**[直接下载 SwitchEnv.exe · Windows x64](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnv.exe)** · [便携 ZIP 和校验信息](https://github.com/newwuyu/SwitchEnvVar/releases/latest) · [使用说明](使用说明.md) · [版本记录](CHANGELOG.md)
 
 把开发工具链、本地代理和项目变量分别存成配置组，按需组合启用。每次切换前都能预览哪些变量会变、由哪一组管理。比如同时启用「Java 工具链」和「本地代理」后，可以单独关闭代理，保留 Java 环境。
 
@@ -10,8 +10,8 @@ SwitchEnvVar is a Windows environment variable manager built with Rust and CPUI.
 
 ## 快速开始
 
-1. 在 Windows 10 或 11 x64 上，下载文件名以 `windows-x64-portable.zip` 结尾的便携包。要使用登录自启或一键更新，请解压到仅管理员可修改的目录。
-2. 双击 `SwitchEnv.exe`，默认使用普通权限。首次启动会创建「我的开发环境」配置组。旧版数据只读或首次在受保护目录创建数据时，可能需要用当前账号确认一次管理员权限。
+1. 在 Windows 10 或 11 x64 上，[下载单文件版 SwitchEnv.exe](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnv.exe)，或解压发布页中以 `windows-x64-portable.zip` 结尾的便携包。两者包含同一份程序。要使用一键更新或登录自启，请将程序放在仅管理员可修改的固定目录。
+2. 双击程序，默认使用普通权限。首次启动会创建「我的开发环境」配置组。旧版数据只读或首次在受保护目录创建数据时，可能需要用当前账号确认一次管理员权限。
 3. 选中配置组，点击「添加变量」。保存后勾选该组，在「变更预览」里核对原值、新值和作用范围，再点「确认应用」。
 4. 点击「新建终端」打开使用最新环境的 PowerShell。已打开的终端和应用可能需要重新启动。
 
@@ -58,18 +58,22 @@ SwitchEnvVar is a Windows environment variable manager built with Rust and CPUI.
 
 ## 在原目录更新
 
+从 **v0.5.2** 起，自动更新会保留正在运行的 EXE 的文件名，包括中文、空格和下载时附加的 `(1)`。程序升级、启动验证和回退都使用同一路径，已经指向该路径的登录自启任务继续有效。
+
 主窗口左上角显示当前版本。程序会在后台检查 GitHub 正式版，也可以手动打开 **「设置」→「检查更新」→「下载并安装」**（v0.4.2 的入口在「使用帮助」）。安装完成后程序自动重启，保留原目录的 `data` 和登录自启任务。
 
 - **权限**　从 v0.4.2 起，父目录允许普通用户写入也能原地更新，无需迁移或修改父目录权限。安装目录、程序及更新文件仍需管理员写入保护。若更新进程权限不足，下载验签后会请求当前账号的管理员确认，取消后原版本继续运行。
 - **校验与回退**　程序验证更新清单的 Ed25519 签名，并核对版本、文件大小和 SHA-256。新版启动检查失败或未能确认就绪时，更新助手会尝试恢复上一版。
 
-### 从旧版 SwitchEnv 或 SwitchEnvVar 升级
+### 旧版提示「找不到可覆盖更新的 SwitchEnv.exe 安装目录」
 
-如果旧版没有更新入口，或 v0.4.1 及更早版本因父目录权限拦截下载，请先手动覆盖一次。
+v0.5.1 及更早版本只识别名为 `SwitchEnv.exe` 的主程序。如果你直接运行了 `SwitchEnvVar-update-windows-x64.exe`，或给程序改过名，旧版会在下载前拦截更新。请手动覆盖一次，**保留原来的文件名**，无需重新设置登录自启。
 
 1. 在托盘菜单中退出旧版，备份整个 `data` 目录。
-2. 只用便携包中的 `SwitchEnv.exe` 覆盖原位置的同名文件，保留原有 `data` 和登录任务。
-3. 重新启动，核对版本号和已启用的配置组。后续版本可在应用内更新。
+2. 将[新版 EXE](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnv.exe) 下载到临时目录。把新文件改成旧程序的完整文件名，再覆盖原位置的旧文件。例如原文件名为 `SwitchEnvVar-update-windows-x64.exe`，就用这个名字覆盖。
+3. 从原路径打开程序，核对版本号和已启用的配置组。后续版本可直接在应用内更新。
+
+没有更新入口的旧版、因父目录权限检查被拦截的 v0.4.1 及更早版本，也可以按以上步骤升级。发布页仍保留 `SwitchEnvVar-update-windows-x64.exe`、`.json` 和 `.sig` 的旧下载地址，供已有客户端自动更新。
 
 ## 从源码构建
 

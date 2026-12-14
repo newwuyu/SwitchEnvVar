@@ -3,9 +3,9 @@ mod permissions;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::ptr::{null, null_mut};
@@ -14,18 +14,22 @@ use std::time::{Duration, Instant};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
+};
 
 use super::package::{MANIFEST, PAYLOAD, Package, SIGNATURE};
 use crate::desktop::native;
 use crate::domain::{Result, invalid};
 use crate::store::{read_json, write_json};
 
-const APPLICATION: &str = "SwitchEnv.exe";
+// Before 0.5.2 this was the only possible target. New updates use the actual
+// process image, never a release asset name or an arbitrary path argument.
+const LEGACY_APPLICATION: &str = "SwitchEnv.exe";
 const DIRECTORY: &str = ".switchenv-update";
 const RUNNER: &str = "runner.exe";
 const JOURNAL: &str = "transaction.json";
@@ -35,6 +39,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    #[serde(default)]
+    application: Option<String>,
     previous_sha256: String,
     next_sha256: String,
     #[serde(default)]
@@ -51,9 +57,16 @@ struct Layout {
 impl Layout {
     fn for_application(executable: &Path) -> io::Result<Self> {
         let folder = executable.parent().ok_or_else(unsupported_path)?;
-        if !executable
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(APPLICATION))
+        if !executable.is_absolute()
+            || !executable
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || executable
+                .file_name()
+                .is_none_or(|name| name.encode_wide().any(|c| c == b':' as u16))
+            || folder
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(DIRECTORY))
         {
             return Err(unsupported_path());
         }
@@ -63,14 +76,30 @@ impl Layout {
         })
     }
 
-    fn for_runner(executable: &Path) -> io::Result<Self> {
-        let directory = executable.parent().ok_or_else(unsupported_path)?;
-        let folder = directory.parent().ok_or_else(unsupported_path)?;
-        let layout = Self::for_application(&folder.join(APPLICATION))?;
-        if executable != layout.scratch.join(RUNNER) {
-            return Err(unsupported_path());
+    fn for_runner(runner: &Path, application: &Path) -> io::Result<Self> {
+        let layout = Self::for_application(application)?;
+        if runner != layout.scratch.join(RUNNER) {
+            return Err(io::Error::other("更新助手与运行中的程序不在同一安装目录。"));
         }
         Ok(layout)
+    }
+
+    fn application_name(&self) -> io::Result<&str> {
+        self.executable
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(unsupported_path)
+    }
+
+    fn check_target(&self, journal: &Journal) -> io::Result<()> {
+        // Only compare the name. Never use a journal field to construct a path.
+        let recorded = journal.application.as_deref().unwrap_or(LEGACY_APPLICATION);
+        if !self.application_name()?.eq_ignore_ascii_case(recorded) {
+            return Err(io::Error::other(
+                "上次更新属于另一程序文件，请从原文件启动以完成恢复。",
+            ));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> io::Result<File> {
@@ -98,7 +127,7 @@ pub(in crate::desktop) fn pin_data_setup(executable: &Path) -> io::Result<impl S
 }
 
 fn unsupported_path() -> io::Error {
-    io::Error::other("找不到可覆盖更新的 SwitchEnv.exe 安装目录。")
+    io::Error::other("无法确认正在运行的 EXE 路径，请从安装目录中的主程序启动。")
 }
 
 pub(super) fn preflight(data: &Path) -> io::Result<()> {
@@ -264,6 +293,9 @@ pub(in crate::desktop) fn check_interrupted(
     }
     let _guard = layout.trusted(fixture)?;
     if !fixture && !native::is_elevated() {
+        let journal: Journal =
+            read_json(&layout.scratch.join(JOURNAL))?.ok_or_else(unsupported_path)?;
+        layout.check_target(&journal)?;
         native::request_recovery(executable, data)?;
         return Ok(true);
     }
@@ -277,6 +309,7 @@ pub(in crate::desktop) fn check_interrupted(
     }
     let journal: Journal = read_json(&layout.scratch.join(JOURNAL))?
         .ok_or_else(|| io::Error::other("更新恢复记录已丢失。"))?;
+    layout.check_target(&journal)?;
     let runner = layout.scratch.join(RUNNER);
     if hash(&runner)? != journal.previous_sha256 {
         return Err(io::Error::other("更新恢复程序与上次安装的程序不匹配。").into());
@@ -321,6 +354,7 @@ pub(in crate::desktop) fn ready_marker(
     let journal: Journal = read_json(&layout.scratch.join(JOURNAL))
         .map_err(io::Error::other)?
         .ok_or_else(unsupported_path)?;
+    layout.check_target(&journal)?;
     if journal.handoff != Some(handoff)
         || hash(executable)? != journal.next_sha256
         || !matches!(layout.lock(), Err(error) if error.raw_os_error() == Some(32))
@@ -374,16 +408,45 @@ pub(in crate::desktop) fn dispatch() -> Option<Result<()>> {
             .map(|arg| uuid::Uuid::parse_str(&arg.to_string_lossy()))
             .transpose()
             .map_err(io::Error::other)?;
-        if arguments.next().is_some() || !data.is_absolute() {
+        if arguments.next().is_some() || !data.is_absolute() || pid == 0 {
             return Err(unsupported_path().into());
         }
-        let layout = Layout::for_runner(&std::env::current_exe()?)?;
+        // During the pin handshake the application is still alive, even across
+        // UAC. Get the target from Windows and wait on that same process handle.
+        let runner = std::env::current_exe()?;
+        let legacy_recovery = ack.is_none() && version.is_none();
+        let parent = open_parent(pid, legacy_recovery)?;
+        let application = if legacy_recovery {
+            runner
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(unsupported_path)?
+                .join(LEGACY_APPLICATION)
+        } else {
+            process_image(parent.as_ref().ok_or_else(unsupported_path)?)?
+        };
+        let layout = Layout::for_runner(&runner, &application)?;
         let _guard = layout.trusted(fixture)?;
+        let runner_hash = hash(&runner)?;
+        if version.is_some() {
+            if hash(&layout.executable)? != runner_hash {
+                return Err(invalid("更新助手与原程序不一致，已停止更新。"));
+            }
+        } else {
+            let journal: Journal =
+                read_json(&layout.scratch.join(JOURNAL))?.ok_or_else(unsupported_path)?;
+            layout.check_target(&journal)?;
+            if journal.previous_sha256 != runner_hash
+                || (legacy_recovery && journal.application.is_some())
+            {
+                return Err(invalid("无法核实上次更新的恢复程序。"));
+            }
+        }
         if let Some(id) = ack {
             let marker = layout.scratch.join(format!("pinned-{id}"));
             File::create_new(marker)?.write_all(std::process::id().to_string().as_bytes())?;
         }
-        run_helper(layout, pid, &data, version.as_ref(), fixture)
+        run_helper(layout, parent, &data, version.as_ref(), fixture)
     })())
 }
 
@@ -407,13 +470,15 @@ fn next_text(arguments: &mut impl Iterator<Item = std::ffi::OsString>) -> io::Re
 
 fn run_helper(
     layout: Layout,
-    parent_pid: u32,
+    parent: Option<OwnedHandle>,
     data: &Path,
     version: Option<&Version>,
     fixture: bool,
 ) -> Result<()> {
     let lock = wait_for_lock(&layout)?;
-    wait_for_exit(parent_pid)?;
+    if let Some(parent) = parent {
+        wait_for_exit(&parent)?;
+    }
     let journal = layout.scratch.join(JOURNAL);
     let outcome = match version {
         Some(version) => replace_and_probe(&layout, data, version, fixture),
@@ -463,6 +528,7 @@ fn replace_and_probe(layout: &Layout, data: &Path, version: &Version, fixture: b
     OpenOptions::new().write(true).open(&backup)?.sync_all()?;
     let handoff = uuid::Uuid::new_v4();
     let transaction = Journal {
+        application: Some(layout.application_name()?.to_owned()),
         previous_sha256: hash(&backup)?,
         next_sha256: hex::encode(Sha256::digest(&package.executable)),
         handoff: Some(handoff),
@@ -547,6 +613,7 @@ fn app_command(layout: &Layout, data: &Path, fixture: bool) -> io::Result<Comman
 }
 
 fn restore(layout: &Layout, journal: &Journal) -> io::Result<()> {
+    layout.check_target(journal)?;
     if layout.executable.try_exists()? {
         let running = hash(&layout.executable)?;
         if running == journal.previous_sha256 {
@@ -626,18 +693,34 @@ fn wait_for_lock(layout: &Layout) -> io::Result<File> {
     }
 }
 
-fn wait_for_exit(pid: u32) -> io::Result<()> {
-    let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+fn open_parent(pid: u32, legacy_recovery: bool) -> io::Result<Option<OwnedHandle>> {
+    let process = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            Ok(())
+        return if legacy_recovery && error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(None)
         } else {
             Err(error)
         };
     }
-    let result = unsafe { WaitForSingleObject(process, TIMEOUT.as_millis() as u32) };
-    unsafe { CloseHandle(process) };
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(process) }))
+}
+
+fn process_image(process: &OwnedHandle) -> io::Result<PathBuf> {
+    let mut path = vec![0u16; 32768];
+    let mut size = path.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut size)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&path[..size as usize]).into())
+}
+
+fn wait_for_exit(process: &OwnedHandle) -> io::Result<()> {
+    let result =
+        unsafe { WaitForSingleObject(process.as_raw_handle(), TIMEOUT.as_millis() as u32) };
     if result == WAIT_OBJECT_0 {
         Ok(())
     } else {
@@ -661,6 +744,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preserves_the_running_exe_name_instead_of_the_download_name() {
+        let folder = Path::new(r"D:\Program Files\工具");
+        for name in [
+            PAYLOAD,
+            "SwitchEnvVar.exe",
+            "SwitchEnv (1).exe",
+            "开发环境 & 工具.EXE",
+            "runner.exe",
+            "SwitchEnv.exe",
+        ] {
+            let path = folder.join(name);
+            let layout = Layout::for_application(&path).unwrap();
+            assert_eq!(layout.executable, path);
+            assert_eq!(layout.scratch, folder.join(DIRECTORY));
+            let runner = Layout::for_runner(&layout.scratch.join(RUNNER), &path).unwrap();
+            assert_eq!(runner.executable, path);
+            assert_eq!(
+                app_command(&layout, &folder.join("data"), true)
+                    .unwrap()
+                    .get_program(),
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn runner_rejects_targets_outside_its_installation_and_nested_helpers() {
+        let runner = Path::new(r"D:\App\.switchenv-update\runner.exe");
+        for target in [
+            r"D:\Elsewhere\SwitchEnv.exe",
+            r"D:\App\another\tool.exe",
+            r"D:\App\.switchenv-update\runner.exe",
+            r"D:\App\tool.exe:stream.exe",
+            r"D:\App\config.json",
+            r"relative.exe",
+        ] {
+            assert!(
+                Layout::for_runner(runner, Path::new(target)).is_err(),
+                "{target}"
+            );
+        }
+        assert!(
+            Layout::for_runner(
+                Path::new(r"D:\App\runner.exe"),
+                Path::new(r"D:\App\custom.exe")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_journals_only_match_the_original_name_and_cannot_redirect_recovery() {
+        let mut journal: Journal =
+            serde_json::from_str(r#"{"previous_sha256":"one","next_sha256":"two"}"#).unwrap();
+        let standard = Layout::for_application(Path::new(r"D:\App\SwitchEnv.exe")).unwrap();
+        let custom = Layout::for_application(Path::new(r"D:\App\我的 环境 (1).exe")).unwrap();
+        assert!(standard.check_target(&journal).is_ok());
+        assert!(custom.check_target(&journal).is_err());
+        journal.application = Some(custom.application_name().unwrap().to_owned());
+        let encoded = serde_json::to_vec(&journal).unwrap();
+        assert!(
+            custom
+                .check_target(&serde_json::from_slice(&encoded).unwrap())
+                .is_ok()
+        );
+        assert!(standard.check_target(&journal).is_err());
+        journal.application = Some(r"..\SwitchEnv.exe".into());
+        assert!(standard.check_target(&journal).is_err());
+        assert!(custom.check_target(&journal).is_err());
+    }
+
+    #[test]
+    fn lookup_uses_the_live_process_image_and_rejects_missing_callers() {
+        let me = open_parent(std::process::id(), false).unwrap().unwrap();
+        let image = process_image(&me).unwrap();
+        assert_eq!(
+            image.canonicalize().unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
+        assert!(open_parent(0, false).is_err());
+    }
+
+    #[test]
     #[ignore = "requires an existing protected SwitchEnv.exe installation"]
     fn verify_installed_update_path_without_mutating_it() {
         let path = PathBuf::from(std::env::var_os("SWITCHENV_TEST_INSTALL_EXE").unwrap());
@@ -675,7 +841,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("switchenv-idle-{}", uuid::Uuid::new_v4()));
         let scratch = root.join(DIRECTORY);
         fs::create_dir_all(&scratch).unwrap();
-        let application = root.join(APPLICATION);
+        let application = root.join(LEGACY_APPLICATION);
         let data = root.join("data");
         assert!(!check_interrupted(&application, &data, false).unwrap());
         let layout = Layout::for_application(&application).unwrap();

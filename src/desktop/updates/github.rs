@@ -325,6 +325,27 @@ mod tests {
     }
 
     #[test]
+    fn manual_exe_is_optional_and_does_not_replace_the_legacy_payload() {
+        let current = Version::new(0, 5, 1);
+        let status = |files: &[&str]| {
+            let mut r = release("v0.5.2", "SwitchEnvVar-0.5.2-windows-x64-portable.zip");
+            r.assets.extend(files.iter().map(|name| Asset {
+                name: name.to_string(),
+                state: "uploaded".into(),
+                size: 1,
+            }));
+            r.status(&current).unwrap()
+        };
+        let mut files = vec![package::MANIFEST, package::SIGNATURE, package::PAYLOAD];
+        let signed = package::trusted_key().is_some();
+        assert_eq!(matches!(status(&files), Status::Signed(_)), signed);
+        files.push("SwitchEnv.exe");
+        assert_eq!(matches!(status(&files), Status::Signed(_)), signed);
+        files.retain(|name| *name != package::PAYLOAD);
+        assert!(matches!(status(&files), Status::Available(_)));
+    }
+
+    #[test]
     fn offers_only_newer_stable_releases_with_a_finished_x64_package() {
         let current = Version::parse("0.3.9").unwrap();
         let x64 = "SwitchEnvVar-0.3.10-windows-x64-portable.zip";
