@@ -81,7 +81,7 @@ try {
     $folderAcl=Get-Acl -LiteralPath $install
     $folderAcl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)')
     Set-Acl -LiteralPath $install -AclObject $folderAcl
-    $files=@((Join-Path $data 'state.json'),(Join-Path $data 'settings.json'),(Join-Path $backup '20261214-100000-fixture.json'))
+    $files=@((Join-Path $data 'state.json'),(Join-Path $data 'settings.json'),(Join-Path $backup '20261214-100000-00112233445566778899aabbccddeeff.json'))
     $state=[ordered]@{Version=2;UserSid=$sid;Profiles=@();Active=$null;ActiveGroups=@();History=@()}|ConvertTo-Json -Compress
     $saved=@{}
     foreach($file in $files){
@@ -91,6 +91,20 @@ try {
     }
     $document=Join-Path $data 'my-export.json'
     [IO.File]::WriteAllText($document,'{}')
+    $unrelated=Join-Path $backup '20261214-100000-my-export.json'
+    [IO.File]::WriteAllText($unrelated,'{}')
+    $scratch=Join-Path $install '.switchenv-update'
+    $null=New-Item -ItemType Directory -Path $scratch
+    $report=Join-Path $scratch 'result.txt'
+    [IO.File]::WriteAllText($report,'old update')
+    $foreign=Join-Path $root 'other-file.txt'
+    [IO.File]::WriteAllText($foreign,'not managed by the installer')
+    $foreignRights=(Get-Acl -LiteralPath $foreign).Sddl
+    $link=Join-Path $scratch 'previous.exe'
+    $null=New-Item -ItemType HardLink -Path $link -Target $foreign
+    Install-Test $install 'reject-hardlinked-cache' $false
+    Require-Result ((Get-Acl -LiteralPath $foreign).Sddl -ceq $foreignRights) 'Linked file ACL changed.'
+    Remove-Item -LiteralPath $link
     $action=New-ScheduledTaskAction -Execute $exe -WorkingDirectory $install -Argument ('--startup --expected-user-sid "'+$sid+'"')
     $trigger=New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
     $principal=New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
@@ -102,6 +116,7 @@ try {
     Require-Result ((Get-ItemPropertyValue -LiteralPath $uninstall -Name DisplayVersion) -eq $old) 'Windows Apps version mismatch.'
     Require-Result ((Get-FileHash -LiteralPath $exe).Hash -ceq $digest) 'Installed binary hash mismatch.'
     Run-Check $exe @('--verify-installation') 'registered-protected-executable'
+    Require-Result ((Get-Acl -LiteralPath $report).AreAccessRulesProtected -and [IO.File]::ReadAllText($report) -ceq 'old update') 'Old cache not protected or changed.'
     Run-Check $loose @('--verify-installation') 'copied-program-remains-portable' $false
     Verify-Preserved
     Install-Test $install 'in-place-reinstall'
@@ -116,11 +131,13 @@ try {
     Verify-Preserved
     Uninstall-Test $install 'uninstall-purge' $true
     foreach($file in $files){Require-Result (!(Test-Path -LiteralPath $file)) 'Managed data still present.'}
-    Require-Result ((Test-Path -LiteralPath $document) -and (Get-Acl -LiteralPath $parent).Sddl -ceq $rights) 'Export or parent changed.'
+    Require-Result ((Test-Path -LiteralPath $document) -and (Test-Path -LiteralPath $unrelated) -and (Get-Acl -LiteralPath $parent).Sddl -ceq $rights) 'Export or parent changed.'
     $fresh=Join-Path $root 'new install'
     Install-Test $fresh 'clean-install'
     $exe=Join-Path $fresh 'SwitchEnv.exe'
     Run-Check $exe @('--verify-installation') 'clean-install-mode'
+    Require-Result ((Test-Path -LiteralPath (Join-Path $fresh 'data\.switchenv.lock')) -and
+        !(Test-Path -LiteralPath (Join-Path $fresh 'data\state.json'))) 'Setup must prepare writable storage without creating synthetic profiles.'
     Uninstall-Test $fresh 'clean-uninstall' $false
     'PASS Windows installation, in-place conversion, registration, permissions, logon and both uninstall choices.'
 } finally {

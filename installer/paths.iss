@@ -7,6 +7,13 @@ const
   AttrRead = $80;
   ChangeSecurity = $C0000;
 
+type
+  TFileInfo = record
+    Attributes: Cardinal;
+    CreatedLow, CreatedHigh, AccessLow, AccessHigh, WrittenLow, WrittenHigh: Cardinal;
+    Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow: Cardinal;
+  end;
+
 var
   AppFile: String;
   Pins: array of Integer;
@@ -15,6 +22,8 @@ function OpenObject(Name: String; Access, Share, Security, Disposition, Flags, T
   external 'CreateFileW@kernel32.dll stdcall';
 function FileAttributes(Name: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
+function FileInfo(Handle: Integer; var Info: TFileInfo): Boolean;
+  external 'GetFileInformationByHandle@kernel32.dll stdcall';
 function DriveKind(Name: String): Cardinal;
   external 'GetDriveTypeW@kernel32.dll stdcall';
 function CloseObject(Handle: Integer): Boolean;
@@ -52,19 +61,24 @@ begin
   Result := Product = 'SwitchEnvVar';
 end;
 
-procedure ReleasePins;
+procedure ReleaseTo(Count: Integer);
 var
   I: Integer;
 begin
-  for I := GetArrayLength(Pins)-1 downto 0 do CloseObject(Pins[I]);
-  SetArrayLength(Pins, 0);
+  for I := GetArrayLength(Pins)-1 downto Count do CloseObject(Pins[I]);
+  SetArrayLength(Pins, Count);
+end;
+
+procedure ReleasePins;
+begin
+  ReleaseTo(0);
 end;
 
 function PinDirectory(Path: String; MayCreate: Boolean): Integer;
 var
   Parent: String;
   N, Handle: Integer;
-  Attr: Cardinal;
+  Info: TFileInfo;
 begin
   Result := 0;
   if Length(Path) = 3 then Exit;
@@ -79,8 +93,8 @@ begin
   N := GetArrayLength(Pins);
   SetArrayLength(Pins, N+1);
   Pins[N] := Handle;
-  Attr := FileAttributes(Path);
-  if ((Attr and DirectoryAttr) = 0) or ((Attr and ReparseAttr) <> 0) then
+  if not FileInfo(Handle, Info) or ((Info.Attributes and DirectoryAttr) = 0) or
+     ((Info.Attributes and ReparseAttr) <> 0) then
     RaiseException('安装路径不能包含符号链接或目录联接。请检查 ' + Path);
   Result := Handle;
 end;
@@ -103,6 +117,7 @@ var
   Desc, Flags: Cardinal;
   Handle: Integer;
   Rules: String;
+  Info: TFileInfo;
 begin
   Flags := $00200000;
   Rules := 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)';
@@ -114,6 +129,10 @@ begin
   Handle := OpenObject(Path, ChangeSecurity or AttrRead, 3, 0, 3, Flags, 0);
   if Handle = -1 then RaiseException('无法保护安装目录或程序 ' + Path);
   try
+    if not FileInfo(Handle, Info) or ((Info.Attributes and ReparseAttr) <> 0) or
+       (Directory <> ((Info.Attributes and DirectoryAttr) <> 0)) or
+       ((not Directory) and (Info.Links <> 1)) then
+      RaiseException('无法保护链接或未知文件 ' + Path);
     if not SecurityDescriptor(Rules, 1, Desc, 0) then RaiseException('无法创建访问规则。');
     try
       if not WriteSecurity(Handle, 5, Desc) then
@@ -129,11 +148,50 @@ end;
 procedure RequireClosed(Path: String);
 var
   Handle: Integer;
+  Info: TFileInfo;
 begin
   if not FileExists(Path) then Exit;
-  Handle := OpenObject(Path, $10000, 7, 0, 3, $00200000, 0);
+  Handle := OpenObject(Path, $10002, 0, 0, 3, $00200000, 0);
   if Handle = -1 then RaiseException('请先从托盘退出 SwitchEnvVar，再重试。');
-  CloseObject(Handle);
+  try
+    if not FileInfo(Handle, Info) or (Info.Links <> 1) or ((Info.Attributes and ReparseAttr) <> 0) then
+      RaiseException('无法覆盖链接文件 ' + Path);
+  finally
+    CloseObject(Handle);
+  end;
+end;
+
+function IsUpdateFile(Name: String): Boolean;
+begin
+  Result := (Name = 'runner.exe') or (Name = 'previous.exe') or
+    (Name = 'restore.exe') or (Name = 'lock') or (Name = 'result.txt') or
+    (Name = 'transaction.json.bak') or (Name = 'SwitchEnvVar-update-windows-x64.exe') or
+    (Name = 'SwitchEnvVar-update-windows-x64.json') or (Name = 'SwitchEnvVar-update-windows-x64.sig');
+end;
+
+procedure PrepareUpdateFolder(Path: String; Apply: Boolean);
+var
+  Entry: TFindRec;
+  Item: String;
+begin
+  if not DirExists(Path) then Exit;
+  if not Apply then PinDirectory(Path, False)
+  else Protect(Path, True);
+  if FindFirst(Path + '\*', Entry) then begin
+    try
+      repeat
+        if (Entry.Name <> '.') and (Entry.Name <> '..') then begin
+          if ((Entry.Attributes and (DirectoryAttr or ReparseAttr)) <> 0) or
+             not IsUpdateFile(Entry.Name) then
+            RaiseException('更新缓存中有未完成的更新或未知文件，请先检查 ' + Path);
+          Item := Path + '\' + Entry.Name;
+          if Apply then Protect(Item, False) else RequireClosed(Item);
+        end;
+      until not FindNext(Entry);
+    finally
+      FindClose(Entry);
+    end;
+  end;
 end;
 
 function RegisteredProgram: String;
@@ -189,6 +247,9 @@ begin
   if (Previous <> '') and (CompareText(Previous, Target) <> 0) then
     RaiseException('现有程序路径和安装登记不一致，请先恢复原文件名。');
   RequireClosed(Target);
+  RequireClosed(Path + '\SwitchEnvVar-LICENSE.txt');
+  PrepareUpdateFolder(Path + '\.switchenv-update', False);
   { Only this dedicated directory receives a new DACL. Parent handles are read-only. }
   Protect(Path, True);
+  PrepareUpdateFolder(Path + '\.switchenv-update', True);
 end;

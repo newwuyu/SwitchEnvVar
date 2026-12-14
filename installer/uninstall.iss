@@ -21,52 +21,67 @@ begin
   DeleteOwned(Path + '.tmp');
 end;
 
-procedure CleanData(Path: String; Demo: Boolean);
+function IsBackup(Name: String): Boolean;
 var
-  BackupDir, Name: String;
+  I: Integer;
+  Suffix: String;
+begin
+  Result := False;
+  Suffix := Copy(Name, 49, MaxInt);
+  if (Suffix <> '.json') and (Suffix <> '.json.bak') and (Suffix <> '.json.tmp') then Exit;
+  for I := 1 to 48 do begin
+    if (I = 9) or (I = 16) then begin
+      if Name[I] <> '-' then Exit;
+    end else if I < 16 then begin
+      if Pos(Name[I], '0123456789') = 0 then Exit;
+    end else if Pos(Name[I], '0123456789abcdefABCDEF') = 0 then Exit;
+  end;
+  Result := True;
+end;
+
+procedure CleanFiles(Path: String; Backups: Boolean);
+var
   Entry: TFindRec;
+  Count: Integer;
 begin
   if not IsRegularFolder(Path) then Exit;
-  DeleteStateFile(Path + '\state.json');
-  DeleteStateFile(Path + '\pending.json');
-  DeleteStateFile(Path + '\settings.json');
-  DeleteOwned(Path + '\.switchenv.lock');
-  if Demo then DeleteStateFile(Path + '\mock-environment.json');
-  BackupDir := Path + '\backups';
-  if IsRegularFolder(BackupDir) then begin
-    if FindFirst(BackupDir + '\*', Entry) then begin
+  Count := GetArrayLength(Pins);
+  try
+    PinDirectory(Path, False);
+    if FindFirst(Path + '\*', Entry) then begin
       try
         repeat
-          Name := Entry.Name;
-          if (Copy(Name, 9, 1) = '-') and (Copy(Name, 16, 1) = '-') and
-              (StrToIntDef(Copy(Name, 1, 8), -1) >= 0) and
-              (StrToIntDef(Copy(Name, 10, 6), -1) >= 0) and
-              ((CompareText(ExtractFileExt(Name), '.json') = 0) or
-               (CompareText(Copy(Name, Length(Name)-8, 9), '.json.bak') = 0) or
-               (CompareText(Copy(Name, Length(Name)-8, 9), '.json.tmp') = 0)) then
-            DeleteOwned(BackupDir + '\' + Name);
+          if (Backups and IsBackup(Entry.Name)) or
+             ((not Backups) and IsUpdateFile(Entry.Name)) then
+            DeleteOwned(Path + '\' + Entry.Name);
         until not FindNext(Entry);
       finally
         FindClose(Entry);
       end;
     end;
-    RemoveDir(BackupDir);
+  finally
+    ReleaseTo(Count);
   end;
   RemoveDir(Path);
 end;
 
-procedure CleanUpdate(Path: String);
+procedure CleanData(Path: String; Demo: Boolean);
+var
+  Count: Integer;
 begin
   if not IsRegularFolder(Path) then Exit;
-  DeleteOwned(Path + '\runner.exe');
-  DeleteOwned(Path + '\previous.exe');
-  DeleteOwned(Path + '\restore.exe');
-  DeleteOwned(Path + '\lock');
-  DeleteOwned(Path + '\result.txt');
-  DeleteOwned(Path + '\transaction.json.bak');
-  DeleteOwned(Path + '\SwitchEnvVar-update-windows-x64.exe');
-  DeleteOwned(Path + '\SwitchEnvVar-update-windows-x64.json');
-  DeleteOwned(Path + '\SwitchEnvVar-update-windows-x64.sig');
+  Count := GetArrayLength(Pins);
+  try
+    PinDirectory(Path, False);
+    DeleteStateFile(Path + '\state.json');
+    DeleteStateFile(Path + '\pending.json');
+    DeleteStateFile(Path + '\settings.json');
+    DeleteOwned(Path + '\.switchenv.lock');
+    if Demo then DeleteStateFile(Path + '\mock-environment.json');
+    CleanFiles(Path + '\backups', True);
+  finally
+    ReleaseTo(Count);
+  end;
   RemoveDir(Path);
 end;
 
@@ -132,7 +147,7 @@ begin
         '选择“是”可在重新安装后继续使用。选择“否”将删除这些数据。已生效的 Windows 环境变量保持不变。',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON1) = IDNO;
     RemoveOwnLoginTask;
-    CleanUpdate(InstallDir + '\.switchenv-update');
+    CleanFiles(InstallDir + '\.switchenv-update', False);
     if PurgeData then begin
       CleanData(InstallDir + '\data', False);
       CleanData(InstallDir + '\demo-data', True);
