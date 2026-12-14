@@ -1,6 +1,6 @@
 # SwitchEnvVar · Windows 环境变量管理与切换
 
-**[直接下载 SwitchEnv.exe · Windows x64](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnv.exe)** · [便携 ZIP 和校验信息](https://github.com/newwuyu/SwitchEnvVar/releases/latest) · [使用说明](使用说明.md) · [版本记录](CHANGELOG.md)
+**[下载安装版 · 推荐](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnvVar-Setup-x64.exe)** · [下载便携版](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnvVar-Portable-x64.zip) · [发布记录与校验值](https://github.com/newwuyu/SwitchEnvVar/releases/latest) · [使用说明](使用说明.md)
 
 把开发工具链、本地代理和项目变量分别存成配置组，按需组合启用。每次切换前都能预览哪些变量会变、由哪一组管理。比如同时启用「Java 工具链」和「本地代理」后，可以单独关闭代理，保留 Java 环境。
 
@@ -10,8 +10,15 @@ SwitchEnvVar is a Windows environment variable manager built with Rust and CPUI.
 
 ## 快速开始
 
-1. 在 Windows 10 或 11 x64 上，[下载单文件版 SwitchEnv.exe](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnv.exe)，或解压发布页中以 `windows-x64-portable.zip` 结尾的便携包。两者包含同一份程序。要使用一键更新或登录自启，请将程序放在仅管理员可修改的固定目录。
-2. 双击程序，默认使用普通权限。首次启动会创建「我的开发环境」配置组。旧版数据只读或首次在受保护目录创建数据时，可能需要用当前账号确认一次管理员权限。
+Windows 10 / 11 x64 可选两种分发方式。配置组、变更预览、按需提权、托盘和登录自启功能相同。
+
+| 版本 | 适合谁 | 如何更新 |
+| --- | --- | --- |
+| [安装版](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnvVar-Setup-x64.exe) | 长期使用，可自选安装目录并从 Windows 的应用列表卸载 | 在「设置」里一键下载安装，自动验签，启动失败时尝试回退 |
+| [便携版](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnvVar-Portable-x64.zip) | 免安装，解压即可使用 | 检查新版本，前往 GitHub 下载后手动覆盖 |
+
+1. 安装版运行 `SwitchEnvVar-Setup-x64.exe`，在 Windows 提示时确认管理员权限。可选择 D 盘上的专用子目录。便携版解压到可写目录，运行 `SwitchEnv.exe`。
+2. 默认以普通权限启动。首次启动会创建「我的开发环境」配置组。打开「设置 → 版本与更新」可以查看当前版本号和运行方式。
 3. 选中配置组，点击「添加变量」。保存后勾选该组，在「变更预览」里核对原值、新值和作用范围，再点「确认应用」。
 4. 点击「新建终端」打开使用最新环境的 PowerShell。已打开的终端和应用可能需要重新启动。
 
@@ -50,30 +57,25 @@ SwitchEnvVar is a Windows environment variable manager built with Rust and CPUI.
 - 「始终以管理员身份运行」默认关闭。开启后，下次手动启动和登录自启均请求管理员权限。取消时本次不启动。再次打开已有实例只会唤回窗口。
 
 <details>
-<summary>查看普通权限下的设置页</summary>
+<summary>查看安装版与便携版的设置页</summary>
 
-![启动与权限、版本更新、配置组文件和使用帮助集中在设置页](docs/settings.png)
+![安装版在设置页提供应用内更新](docs/settings.png)
+
+![便携版在设置页提供手动更新和下载安装版入口](docs/portable.png)
 
 </details>
 
-## 在原目录更新
+## 升级与卸载
 
-从 **v0.5.2** 起，自动更新会保留正在运行的 EXE 的文件名，包括中文、空格和下载时附加的 `(1)`。程序升级、启动验证和回退都使用同一路径，已经指向该路径的登录自启任务继续有效。
+**从旧版或便携版转为安装版**　请先从托盘退出程序，备份整个 `data` 目录，运行[安装程序](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnvVar-Setup-x64.exe)，选择原程序所在的专用目录。安装程序会识别已有的主程序名，包括 `SwitchEnvVar-update-windows-x64.exe` 和自定义名称。原配置、备份和指向该路径的登录任务都会保留。安装程序会保护应用目录及程序文件，无需修改磁盘根目录或父目录权限。
 
-主窗口左上角显示当前版本。程序会在后台检查 GitHub 正式版，也可以手动打开 **「设置」→「检查更新」→「下载并安装」**（v0.4.2 的入口在「使用帮助」）。安装完成后程序自动重启，保留原目录的 `data` 和登录自启任务。
+**安装版更新**　打开「设置 → 检查更新 → 下载并安装」。程序验证 Ed25519 清单签名、Windows 平台、版本、大小与 SHA-256，再按需请求管理员确认。取消后当前程序继续运行。
 
-- **权限**　从 v0.4.2 起，父目录允许普通用户写入也能原地更新，无需迁移或修改父目录权限。安装目录、程序及更新文件仍需管理员写入保护。若更新进程权限不足，下载验签后会请求当前账号的管理员确认，取消后原版本继续运行。
-- **校验与回退**　程序验证更新清单的 Ed25519 签名，并核对版本、文件大小和 SHA-256。新版启动检查失败或未能确认就绪时，更新助手会尝试恢复上一版。
+**便携版更新**　点击「前往下载」，退出托盘程序，只用新版 EXE 覆盖原文件。保留原目录、原文件名和 `data`，尤其是已开启自启时。也可以点「下载安装版」转换为安装版。旧版应用内更新只会替换 EXE，单独下载 EXE 或使用旧版自动更新升级到 v0.6.0 后，未运行安装程序的副本均为便携版。
 
-### 旧版提示「找不到可覆盖更新的 SwitchEnv.exe 安装目录」
+**卸载安装版**　先从托盘退出，再从 Windows「设置 → 应用」卸载 SwitchEnvVar。默认保留配置、启动偏好、历史和备份，可以选择删除这些数据。卸载会移除对应的登录任务。若希望恢复启用配置组前的环境变量，请先在程序中停用相关组。
 
-v0.5.1 及更早版本只识别名为 `SwitchEnv.exe` 的主程序。如果你直接运行了 `SwitchEnvVar-update-windows-x64.exe`，或给程序改过名，旧版会在下载前拦截更新。请手动覆盖一次，**保留原来的文件名**，无需重新设置登录自启。
-
-1. 在托盘菜单中退出旧版，备份整个 `data` 目录。
-2. 将[新版 EXE](https://github.com/newwuyu/SwitchEnvVar/releases/latest/download/SwitchEnv.exe) 下载到临时目录。把新文件改成旧程序的完整文件名，再覆盖原位置的旧文件。例如原文件名为 `SwitchEnvVar-update-windows-x64.exe`，就用这个名字覆盖。
-3. 从原路径打开程序，核对版本号和已启用的配置组。后续版本可直接在应用内更新。
-
-没有更新入口的旧版、因父目录权限检查被拦截的 v0.4.1 及更早版本，也可以按以上步骤升级。发布页仍保留 `SwitchEnvVar-update-windows-x64.exe`、`.json` 和 `.sig` 的旧下载地址，供已有客户端自动更新。
+旧版更新附件仍保留在发布页，供旧客户端读取。新用户请选择页面顶部的安装版或便携版。
 
 ## 从源码构建
 
@@ -84,7 +86,7 @@ cargo build --locked --features windows-integration --target x86_64-pc-windows-m
 .\target\x86_64-pc-windows-msvc\debug\SwitchEnv.exe --demo
 ```
 
-运行 `cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --all-targets` 执行测试。使用 `.\package-rust-release.ps1` 生成便携包，输出位于 `dist\`。未嵌入正式发布公钥的本地构建只能检查版本和打开发布页。详情见 [Rust 迁移与发布说明](docs/cpui-rust-migration.md)。
+运行 `cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --all-targets` 执行测试。使用 PowerShell 7 运行 `.\package-rust-release.ps1`，在 `dist\` 生成安装包和便携 ZIP。首次打包会下载并验证固定版本的 Inno Setup 构建工具和简体中文语言文件。未嵌入正式发布公钥的本地构建只能检查版本和打开发布页。详情见 [Rust 迁移与发布说明](docs/cpui-rust-migration.md)。
 
 ## 参与开发
 

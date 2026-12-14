@@ -108,6 +108,13 @@ begin
      (DriveKind(Copy(Path, 1, 3)) <> 3) or (Pos(':', Copy(Path, 3, MaxInt)) > 0) or
      (Leaf = 'program files') or (Leaf = 'program files (x86)') or (Leaf = 'windows') or
      (Leaf = 'users') or (Leaf = 'programdata') or (Leaf = '.switchenv-update') or
+     (Leaf = 'downloads') or (Leaf = 'desktop') or (Leaf = 'documents') or
+     (Leaf = 'appdata') or (Leaf = 'system32') or (Leaf = 'syswow64') or
+     (CompareText(Path, ExpandConstant('{localappdata}')) = 0) or
+     (CompareText(Path, ExpandConstant('{userappdata}')) = 0) or
+     (CompareText(Path, ExpandConstant('{userdesktop}')) = 0) or
+     (CompareText(Path, ExpandConstant('{userdocs}')) = 0) or
+     (CompareText(Path, RemoveBackslashUnlessRoot(ExpandConstant('{%TEMP}'))) = 0) or
      (CompareText(Path, ExpandConstant('{%USERPROFILE}')) = 0) then
     RaiseException('请选择本地磁盘上的应用专用子目录，例如 D:\Program Files\SwitchEnvVar。');
 end;
