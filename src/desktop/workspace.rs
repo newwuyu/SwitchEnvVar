@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use cpui::{FileDialog, FileDialogOutcome, Key, Shortcut, TableColumn, Ui};
 
@@ -25,6 +26,7 @@ const MOVE: &str = "move-variables";
 const CONFIRM: &str = "confirm-action";
 const HELP: &str = "help";
 const JSON_CHOOSER: &str = "profiles-json";
+const PROGRESS_DELAY: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Default, PartialEq)]
 enum Page {
@@ -109,6 +111,7 @@ pub(super) struct Workspace {
     variable_editor: Option<EntryEditor>,
     confirmation: Option<Confirmation>,
     file_operation: Option<FileOperation>,
+    file_status: String,
     scope_filter: Option<Scope>,
     owner_filter: OwnershipFilter,
     reveal: bool,
@@ -142,6 +145,7 @@ impl Workspace {
             variable_editor: None,
             confirmation: None,
             file_operation: None,
+            file_status: String::new(),
             scope_filter: None,
             owner_filter: OwnershipFilter::All,
             reveal: false,
@@ -193,6 +197,30 @@ impl Workspace {
 
     pub(super) fn busy(&self) -> bool {
         self.session.busy()
+    }
+
+    fn can_edit(&self) -> bool {
+        !self.busy() && self.session.pending.is_none()
+    }
+
+    fn group_status(&self, ui: &mut Ui<'_>, active: usize) {
+        // Keep a stable row above the search box. Fast commits need no spinner.
+        if let Some((message, started)) = self.session.progress() {
+            let remaining = PROGRESS_DELAY.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                ui.spinner().size(14);
+                ui.text(message)
+                    .text_sm()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(message);
+                return;
+            }
+            ui.request_repaint_after(remaining);
+        }
+        ui.text(format_args!("已启用 {active} 组"))
+            .text_sm()
+            .muted();
     }
 
     pub(super) fn poll_commit(&mut self) {
@@ -255,16 +283,8 @@ impl Workspace {
     }
 
     pub fn ui(&mut self, ui: &mut Ui<'_>, tray_available: bool) {
-        if self.busy() {
-            ui.column().fill().p(24).gap(12).children(|ui| {
-                ui.heading("SwitchEnvVar");
-                ui.row().gap(10).items_center().children(|ui| {
-                    ui.spinner();
-                    ui.text("正在核对并应用修改…");
-                });
-            });
-            return;
-        }
+        // Render the last committed snapshot even while the worker owns the
+        // backend. Reading, searching and scrolling do not need its lock.
         let dialog_open = [
             PROFILE_EDITOR,
             VARIABLE_EDITOR,
@@ -275,16 +295,17 @@ impl Workspace {
         ]
         .iter()
         .any(|&key| ui.is_dialog_open(key));
-        if !dialog_open {
+        if !dialog_open && !self.busy() {
             if ui.take_key(Key::F5) {
                 self.reload();
             }
-            if self.session.pending.is_none() && ui.shortcut_pressed(Shortcut::command('n')) {
+            if self.can_edit() && ui.shortcut_pressed(Shortcut::command('n')) {
                 self.open_profile_editor(ui, None);
             }
         }
+        let can_edit = self.can_edit();
         let previous_page = self.page.clone();
-        let mut action = if self.session.pending.is_none() && !dialog_open {
+        let mut action = if can_edit && !dialog_open {
             self.tray_action.take()
         } else {
             None
@@ -316,12 +337,11 @@ impl Workspace {
                     ui.row()
                         .w_fill()
                         .items_center()
+                        .gap(6)
                         .justify_between()
                         .children(|ui| {
                             ui.text("配置组").font_semibold();
-                            ui.text(format_args!("已启用 {} 组", active.len()))
-                                .text_sm()
-                                .muted();
+                            self.group_status(ui, active.len());
                         });
                     ui.text_input(&mut self.profile_search)
                         .placeholder("搜索配置组…")
@@ -353,7 +373,7 @@ impl Workspace {
                                         let verb = if enabled { "停用" } else { "启用" };
                                         if ui
                                             .checkbox(&mut enabled, "")
-                                            .disabled(self.session.pending.is_some())
+                                            .disabled(!can_edit)
                                             .aria_label(format_args!("{} {}", verb, profile.name))
                                             .changed()
                                         {
@@ -366,22 +386,13 @@ impl Workspace {
                         });
                     });
                     ui.separator();
-                    let blocked = self.session.pending.is_some();
                     let create = ui
                         .button("新建配置组")
                         .primary()
                         .w_fill()
-                        .disabled(blocked)
+                        .disabled(!can_edit)
                         .clicked();
                     ui.sidebar_item(&mut self.page, Page::History, "切换记录");
-                    ui.row().w_fill().gap(4).children(|ui| {
-                        if ui.button("导入").ghost().disabled(blocked).clicked() {
-                            self.open_file_dialog(ui, FileOperation::Import);
-                        }
-                        if ui.button("导出").ghost().clicked() {
-                            self.begin_export(ui);
-                        }
-                    });
                     if create {
                         self.open_profile_editor(ui, None);
                     }
@@ -392,6 +403,7 @@ impl Workspace {
             if self.page != previous_page {
                 self.table.clear_selection();
                 self.status.clear();
+                self.file_status.clear();
             }
             ui.column()
                 .fill()
@@ -505,7 +517,12 @@ impl Workspace {
         if self.session.pending.is_some() {
             ui.row().items_center().gap(8).children(|ui| {
                 ui.text("有未完成的修改。");
-                if ui.button("恢复未完成的修改").outline().clicked() {
+                if ui
+                    .button("恢复未完成的修改")
+                    .outline()
+                    .disabled(self.busy())
+                    .clicked()
+                {
                     self.preview_recovery(ui);
                 }
             });
@@ -519,7 +536,7 @@ impl Workspace {
             return;
         }
 
-        let allowed = self.session.pending.is_none();
+        let allowed = self.can_edit();
         ui.row().w_fill().items_center().gap(8).children(|ui| {
             self.table.search_box(ui);
             let scopes = [
@@ -541,7 +558,11 @@ impl Workspace {
             .selected(&rows)
             .map(|row| (row.scope, row.name.clone()))
             .collect();
-        ui.row().w_fill().justify_end().gap(8).children(|ui| {
+        let toolbar = ui.row().w_fill().items_center().justify_end().gap(8);
+        toolbar.children(|ui| {
+            if !self.status.is_empty() {
+                ui.text(&self.status).w_fill().muted();
+            }
             if ui
                 .button("编辑")
                 .outline()
@@ -580,9 +601,6 @@ impl Workspace {
                 self.open_entry_editor(ui, None);
             }
         });
-        if !self.status.is_empty() {
-            ui.text(&self.status).muted();
-        }
         let empty = match &self.page {
             Page::Local
                 if matches!(self.owner_filter, OwnershipFilter::Managed)
@@ -627,12 +645,17 @@ impl Workspace {
     }
 
     fn page_actions(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
-        let allowed = self.session.pending.is_none();
+        let allowed = self.can_edit();
         ui.row().gap(8).children(|ui| {
-            if ui.button("刷新").ghost().clicked() {
+            if ui.button("刷新").ghost().disabled(self.busy()).clicked() {
                 self.reload();
             }
-            if ui.button("新建终端").outline().clicked() {
+            if ui
+                .button("新建终端")
+                .outline()
+                .disabled(self.busy())
+                .clicked()
+            {
                 self.open_terminal();
             }
             match &self.page {
@@ -677,6 +700,7 @@ impl Workspace {
                     let menu = ui
                         .button("•••")
                         .ghost()
+                        .disabled(!allowed)
                         .aria_label("配置组设置")
                         .tooltip("配置组设置")
                         .response();
