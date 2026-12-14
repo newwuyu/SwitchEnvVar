@@ -201,6 +201,7 @@ impl Workspace {
                 self.settings_status.clear();
                 match startup.propose(enabled) {
                     Ok(change) if change.question.is_some() => {
+                        self.settings_status = "尚未切换，原有登录任务保持不变。".into();
                         self.confirmation = Some(super::Confirmation::SwitchStartup(change));
                         ui.open_dialog(super::CONFIRM);
                     }

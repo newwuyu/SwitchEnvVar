@@ -47,7 +47,7 @@ impl Earlier {
 
     pub(super) fn prompt(&self, exe: &str, data: &str) -> String {
         let mut message = format!(
-            "登录 Windows 时只启动一份 SwitchEnvVar。\n\n原程序\n{}\n\n当前程序\n{exe}",
+            "切换后，登录 Windows 将启动当前程序。配置不会移动，旧程序也会保留。\n\n原程序\n{}\n\n当前程序\n{exe}",
             self.executable
         );
         if !same_text(&self.data, data) {
@@ -56,7 +56,6 @@ impl Earlier {
                 self.data
             ));
         }
-        message.push_str("\n\n切换只会修改开机自启，不移动配置或删除旧程序。");
         message
     }
 }

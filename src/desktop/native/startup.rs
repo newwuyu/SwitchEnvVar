@@ -182,6 +182,10 @@ impl Startup {
     pub(super) fn reconcile_installation(&self, interactive: bool) -> Result<()> {
         let (_apartment, folder) = open_folder()?;
         let previous = read(&folder, &self.name)?;
+        if previous.is_none() {
+            // Only the exact legacy Run command owned by this copy can be migrated.
+            return self.migrate(None).map(drop);
+        }
         let Some((true, xml)) = &previous else {
             return Ok(());
         };
