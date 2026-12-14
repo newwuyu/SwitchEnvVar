@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use cpui::Waker;
 
@@ -63,6 +64,8 @@ struct Completion {
 
 struct Running {
     label: String,
+    progress: String,
+    started: Instant,
     receiver: mpsc::Receiver<Completion>,
 }
 
@@ -183,6 +186,12 @@ impl Session {
         self.running.is_some()
     }
 
+    pub(super) fn progress(&self) -> Option<(&str, Instant)> {
+        self.running
+            .as_ref()
+            .map(|job| (job.progress.as_str(), job.started))
+    }
+
     pub(super) fn submit(&mut self, change: Commit, waker: Waker) -> Result<String> {
         if self.busy() {
             return Err(invalid("正在保存，请稍后再试。"));
@@ -195,6 +204,10 @@ impl Session {
             let completion = self.backend()?.commit(change, &self.state);
             return self.finish(completion, label);
         }
+        let progress = match &change {
+            Commit::Apply(plan) => format!("正在{}…", plan.label),
+            Commit::Recover(_) => "正在恢复未完成的修改…".into(),
+        };
         let backend = Arc::clone(&self.backend);
         let state = self.state.clone();
         let (sender, receiver) = mpsc::channel();
@@ -213,8 +226,14 @@ impl Session {
                 drop(sender);
                 waker.wake();
             })?;
-        self.running = Some(Running { label, receiver });
-        Ok("正在应用修改…".into())
+        self.running = Some(Running {
+            label,
+            progress,
+            started: Instant::now(),
+            receiver,
+        });
+        // The sidebar owns progress. The page only shows the final outcome.
+        Ok(String::new())
     }
 
     pub(super) fn poll(&mut self) -> Option<Result<String>> {

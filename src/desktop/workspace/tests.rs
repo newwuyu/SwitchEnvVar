@@ -100,6 +100,27 @@ impl Harness {
             .any(|(_, node)| node.role() == role && node.label() == Some(label))
     }
 
+    fn disabled(&self, role: Role, label: &str) -> bool {
+        self.context
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(label))
+            .unwrap_or_else(|| panic!("Missing {label}"))
+            .1
+            .is_disabled()
+    }
+
+    fn finish_commit(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.app.0.busy() {
+            assert!(std::time::Instant::now() < deadline, "commit timed out");
+            self.app.0.poll_commit();
+            std::thread::yield_now();
+        }
+        self.frame();
+    }
+
     fn displays(&self, text: &str) -> bool {
         self.context.accessibility().nodes.iter().any(|(_, node)| {
             node.label()
@@ -219,19 +240,55 @@ fn group_creation_and_path_editor_write_the_definition_before_applying_it() {
 #[test]
 fn import_and_export_controls_round_trip_definitions_through_the_file_chooser() {
     let mut h = Harness::new();
+    h.target = Offscreen::new(880., 480., 1.).unwrap();
+    h.frame();
+    assert!(!h.has_control(Role::Button, "导入"));
+    assert!(!h.has_control(Role::Button, "导出"));
+    h.click("设置", |r| r == Role::Link);
+    h.frame();
+    h.assert_button_visible("导入");
+    h.assert_button_visible("导出");
     let destination = h.directory.join("export.json");
     let save = h.button("导出");
     h.choose_file(save, &destination);
     assert!(destination.is_file());
+    h.frame();
+    assert!(h.displays("已导出配置组"));
 
     let open = h.button("导入");
     h.choose_file(open, &destination);
+    h.frame();
+    assert!(h.displays("已导入 3 个配置组，尚未启用"));
     let state = h.persisted();
     assert_eq!(state.profiles.len(), 6);
     assert!(state.profiles[3].name.ends_with("（导入）"));
     assert_ne!(state.profiles[0].id, state.profiles[3].id);
     assert_eq!(state.active_profile_ids().count(), 0);
     assert!(state.history.is_empty());
+}
+
+#[test]
+fn file_transfer_stays_in_settings_and_warns_before_exporting_secrets() {
+    let mut h = Harness::new();
+    h.app.0.session.state.profiles[0].entries[0].name = "API_TOKEN".into();
+    h.click("设置", |r| r == Role::Link);
+    h.frame();
+    let first = h.button("导出");
+    assert!(first.file_dialog.is_none());
+    h.frame();
+    assert!(h.displays("导出包含敏感值"));
+    h.button("取消");
+    h.frame();
+    assert!(h.app.0.file_operation.is_none());
+    let bad = h.directory.join("bad.json");
+    fs::write(&bad, "invalid").unwrap();
+    let open = h.button("导入");
+    h.choose_file(open, &bad);
+    h.frame();
+    assert!(h.app.0.page == Page::Settings);
+    assert!(!h.app.0.file_status.is_empty());
+    assert!(h.displays(&h.app.0.file_status));
+    assert_eq!(h.persisted().profiles.len(), 3);
 }
 
 #[test]
@@ -402,8 +459,13 @@ fn safety_export_cannot_overwrite_the_store_or_its_recovery_files() {
         );
     }
     let target = h.directory.join("state.json");
+    h.click("设置", |r| r == Role::Link);
+    h.frame();
     let selection = h.button("导出");
     h.choose_file(selection, &target);
+    h.frame();
+    assert!(!h.app.0.file_status.is_empty());
+    assert!(h.displays(&h.app.0.file_status));
     assert_eq!(h.persisted(), before);
     assert!(!h.directory.join("pending.json").exists());
     assert!(!h.directory.join("backups/record.json").exists());
@@ -412,6 +474,7 @@ fn safety_export_cannot_overwrite_the_store_or_its_recovery_files() {
 #[test]
 fn safety_preview_rejects_a_concurrent_state_change_and_keeps_the_other_save() {
     let mut h = Harness::new();
+    h.app.0.session.demo = false;
     let id = h.app.0.session.state.profiles[0].id.clone();
     h.app.0.request_tray_change(Some(id));
     h.frame();
@@ -422,6 +485,11 @@ fn safety_preview_rejects_a_concurrent_state_change_and_keeps_the_other_save() {
     store.save(&other).unwrap();
     h.button("确认应用");
     h.frame();
+    assert!(h.app.0.busy());
+    assert!(h.has_control(Role::CheckBox, "选择 用户 JAVA_HOME"));
+    h.finish_commit();
+    assert!(h.displays("磁盘上的配置已变化"));
+    assert!(!h.disabled(Role::Button, "刷新"));
     assert_eq!(h.persisted().profiles.len(), 4);
     assert_eq!(h.persisted(), other);
     assert!(
@@ -468,6 +536,12 @@ fn safety_recovery_rejects_a_change_to_a_key_omitted_from_preview() {
         .unwrap() = path.before.clone();
     fs::write(&file, serde_json::to_vec(&partial).unwrap()).unwrap();
     h.app.0 = Workspace::new(super::super::demo::open(&h.directory).unwrap());
+    h.frame();
+    h.click("设置", |r| r == Role::Link);
+    h.frame();
+    assert!(h.disabled(Role::Button, "导入"));
+    assert!(!h.disabled(Role::Button, "导出"));
+    h.click("本机环境", |r| r == Role::Link);
     h.frame();
     h.button("恢复未完成的修改");
     h.frame();
@@ -523,6 +597,51 @@ fn safety_identical_group_update_preserves_the_last_meaningful_undo() {
 }
 
 #[test]
+fn group_commit_keeps_the_workspace_visible() {
+    let mut h = Harness::new();
+    // Use the normal worker with a file-backed demo. TestApp deliberately
+    // waits to poll the completion, so even a fast write has a busy frame.
+    h.app.0.session.demo = false;
+    let selection = "选择 用户 JAVA_HOME";
+    h.click(selection, |r| r == Role::CheckBox);
+    h.frame();
+    for (enable, verb) in [(true, "启用"), (false, "停用")] {
+        let toggle = format!("{verb} Java 工具链");
+        h.click(&toggle, |r| r == Role::CheckBox);
+        h.frame();
+        h.button("确认应用");
+        h.frame();
+        assert!(h.app.0.busy());
+        assert!(h.app.0.page == Page::Local);
+        assert!(
+            h.displays("Java 工具链"),
+            "group list vanished during commit"
+        );
+        assert!(h.has_control(Role::CheckBox, selection));
+        assert!(h.disabled(Role::CheckBox, &toggle));
+        for label in ["编辑", "新建配置组", "刷新", "添加变量"] {
+            assert!(h.disabled(Role::Button, label), "{label} should be busy");
+        }
+        assert_eq!(h.app.0.table.selected(&h.app.0.rows()).count(), 1);
+        h.app.0.request_tray_change(None);
+        h.context.input.shortcuts.push(Shortcut::command('n'));
+        h.context.input.keys.push(Key::F5);
+        h.frame();
+        assert!(h.app.0.tray_action.is_none() && h.app.0.profile_editor.is_none());
+        assert!(h.app.0.status.is_empty());
+        h.finish_commit();
+        assert_eq!(
+            h.app.0.session.state.active_profile_ids().count(),
+            usize::from(enable)
+        );
+        assert!(!h.disabled(Role::Button, "编辑"));
+        assert!(!h.disabled(Role::Button, "新建配置组"));
+        assert!(h.displays(&format!("已保存 · {verb} · Java 工具链")));
+    }
+    assert_eq!(h.persisted().history.len(), 2);
+}
+
+#[test]
 fn background_commit_serializes_writes_and_wakes_the_workspace() {
     let mut h = Harness::new();
     let session = &mut h.app.0.session;
@@ -542,9 +661,28 @@ fn background_commit_serializes_writes_and_wakes_the_workspace() {
     receive
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
-    assert!(session.poll().unwrap().is_ok());
-    assert!(!session.busy());
-    assert_eq!(session.state.active_profile_ids().count(), 1);
+    // The worker has finished and no dialog opened. The previous snapshot
+    // remains visible until the desktop consumes the result.
+    std::thread::sleep(PROGRESS_DELAY);
+    h.frame();
+    assert!(
+        h.displays("Java 工具链"),
+        "no group list after worker signalled"
+    );
+    assert!(h.displays("正在启用 · Java 工具链"));
+    h.click("设置", |r| r == Role::Link);
+    h.frame();
+    assert!(h.disabled(Role::Button, "导入"));
+    assert!(h.disabled(Role::Button, "导出"));
+    assert!(h.displays("正在启用 · Java 工具链"));
+    h.app.0.poll_commit();
+    h.frame();
+    assert!(!h.displays("正在启用"));
+    assert!(h.app.0.file_status.is_empty());
+    assert!(h.displays("已保存 · 启用 · Java 工具链"));
+    assert!(!h.disabled(Role::Button, "导入"));
+    assert!(!h.app.0.busy());
+    assert_eq!(h.app.0.session.state.active_profile_ids().count(), 1);
     assert_eq!(h.persisted().history.len(), 1);
 }
 

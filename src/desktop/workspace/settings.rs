@@ -1,4 +1,4 @@
-use super::{HELP, Workspace};
+use super::{FileOperation, HELP, Workspace};
 use cpui::Ui;
 
 pub(super) fn admin_token() -> bool {
@@ -26,6 +26,10 @@ impl Workspace {
     pub(super) fn settings_page(&mut self, ui: &mut Ui<'_>) {
         let demo = self.session.demo;
         let high = !demo && admin_token();
+        let busy = self.busy();
+        let compact = ui.window_size().1 < 580.;
+        let padding = if compact { 9 } else { 14 };
+        let gap = if compact { 7 } else { 12 };
         ui.row()
             .w_fill()
             .items_center()
@@ -40,13 +44,18 @@ impl Workspace {
                     ui.badge("当前为普通权限").success();
                 }
             });
+        // A tray action can finish on any page, including Settings.
+        if !self.status.is_empty() {
+            ui.text(&self.status).muted();
+        }
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
+            ui.column().w_fill().gap(gap).children(|ui| {
                 ui.text("启动与权限").font_semibold();
                 ui.column()
                     .w_fill()
                     .bordered()
-                    .p(14)
+                    .disabled(busy)
+                    .p(padding)
                     .gap(10)
                     .children(|ui| {
                         let login = self.startup_toggle(ui, high);
@@ -86,15 +95,50 @@ impl Workspace {
                     ui.text(&self.settings_status);
                 }
                 ui.text("版本与更新").font_semibold();
-                ui.column().w_fill().bordered().p(14).gap(8).children(|ui| {
-                    #[cfg(feature = "windows-integration")]
-                    if let Some(updates) = &mut self.updates {
-                        updates.ui(ui, self.update_data.as_deref());
-                        return;
-                    }
-                    ui.text(format!("当前版本 v{}", crate::desktop::VERSION));
-                    ui.text("演示模式不检查或安装更新。").muted();
-                });
+                ui.column()
+                    .w_fill()
+                    .bordered()
+                    .disabled(busy)
+                    .p(padding)
+                    .gap(8)
+                    .children(|ui| {
+                        #[cfg(feature = "windows-integration")]
+                        if let Some(updates) = &mut self.updates {
+                            updates.ui(ui, self.update_data.as_deref());
+                            return;
+                        }
+                        ui.text(format!("当前版本 v{}", crate::desktop::VERSION));
+                        ui.text("演示模式不检查或安装更新。").muted();
+                    });
+                ui.text("配置组文件").font_semibold();
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .bordered()
+                    .p(padding)
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text("导入后不会自动启用。导出的 JSON 包含完整变量值。")
+                            .w_fill()
+                            .text_sm()
+                            .muted();
+                        if ui
+                            .button("导入")
+                            .outline()
+                            .disabled(!self.can_edit())
+                            .clicked()
+                        {
+                            self.file_status.clear();
+                            self.open_file_dialog(ui, FileOperation::Import);
+                        }
+                        if ui.button("导出").outline().disabled(busy).clicked() {
+                            self.file_status.clear();
+                            self.begin_export(ui);
+                        }
+                    });
+                if !self.file_status.is_empty() {
+                    ui.text(&self.file_status).muted();
+                }
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     if ui.button("使用帮助").outline().clicked() {
                         ui.open_dialog(HELP);

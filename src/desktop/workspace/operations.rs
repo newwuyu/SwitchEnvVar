@@ -400,7 +400,7 @@ impl Workspace {
                 };
                 match operation {
                     FileOperation::Import => {
-                        self.status = match self.session.import_profiles(&path) {
+                        self.file_status = match self.session.import_profiles(&path) {
                             Ok(count) => format!("已导入 {count} 个配置组，尚未启用"),
                             Err(error) => error.to_string(),
                         };
@@ -418,13 +418,13 @@ impl Workspace {
                     }
                 }
             }
-            FileDialogOutcome::Unavailable => self.status = "无法打开系统文件对话框。".into(),
+            FileDialogOutcome::Unavailable => self.file_status = "无法打开系统文件对话框。".into(),
             _ => {}
         }
     }
 
     fn export(&mut self, path: &std::path::Path) {
-        self.status = outcome(self.session.export_profiles(path), "已导出配置组");
+        self.file_status = outcome(self.session.export_profiles(path), "已导出配置组");
     }
 
     pub(super) fn open_terminal(&mut self) {
