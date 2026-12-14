@@ -21,7 +21,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BSTR, Interface};
 
-use super::VERSION;
+use super::{VERSION, native::installation::Edition};
+const RELEASES: &str = "https://github.com/newwuyu/SwitchEnvVar/releases";
+const PORTABLE: &str = "SwitchEnvVar-Portable-x64.zip";
+const SETUP: &str = "SwitchEnvVar-Setup-x64.exe";
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MANUAL_COOLDOWN: Duration = Duration::from_secs(30);
@@ -37,6 +40,7 @@ enum Status {
 }
 
 pub(super) struct UpdateCheck {
+    edition: Edition,
     request: SyncSender<()>,
     results: Receiver<Status>,
     checked: Option<Status>,
@@ -51,13 +55,14 @@ pub(super) struct UpdateCheck {
 impl UpdateCheck {
     pub(super) fn start(waker: Waker) -> Self {
         let delay = Duration::from_secs(15 + u64::from(std::process::id() % 30));
-        Self::start_worker(waker, delay, github::check)
+        Self::start_worker(waker, delay, github::check, Edition::current())
     }
 
     fn start_worker(
         waker: Waker,
         delay: Duration,
         check: impl Fn() -> io::Result<Status> + Send + 'static,
+        edition: Edition,
     ) -> Self {
         let (request, requests) = mpsc::sync_channel(1);
         let (completed, results) = mpsc::channel();
@@ -101,6 +106,7 @@ impl UpdateCheck {
                 }
             });
         Self {
+            edition,
             request,
             results,
             checked: None,
@@ -109,9 +115,13 @@ impl UpdateCheck {
             install_blocked: None,
             waker,
             download: None,
-            result: std::env::current_exe()
-                .ok()
-                .and_then(|path| install::startup_report(&path)),
+            result: if edition == Edition::Installed {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|path| install::startup_report(&path))
+            } else {
+                None
+            },
         }
     }
 
@@ -121,7 +131,7 @@ impl UpdateCheck {
         }
         if let Some(result) = self.results.try_iter().last() {
             self.install_blocked = match (&result, data) {
-                (Status::Signed(_), Some(data)) => {
+                (Status::Signed(_), Some(data)) if self.edition == Edition::Installed => {
                     install::preflight(data).err().map(|e| e.to_string())
                 }
                 _ => None,
@@ -159,6 +169,9 @@ impl UpdateCheck {
     }
 
     fn start_download(&mut self, version: Version) {
+        if self.edition != Edition::Installed {
+            return;
+        }
         let (send, receive) = mpsc::channel();
         let waker = self.waker.clone();
         self.result = None;
@@ -176,7 +189,8 @@ impl UpdateCheck {
     }
 
     pub(super) fn ui(&mut self, ui: &mut Ui<'_>, data: Option<&Path>) {
-        ui.text(format!("当前版本 v{VERSION}"));
+        let installed = self.edition == Edition::Installed;
+        ui.text(format!("当前版本 v{VERSION} · {}", self.edition.label()));
         ui.row().gap(8).items_center().children(|ui| {
             let label = if self.checking {
                 "正在检查…"
@@ -193,7 +207,14 @@ impl UpdateCheck {
                     Err(TrySendError::Disconnected(())) => self.checked = Some(Status::Unavailable),
                 }
             }
-            if let Some(Status::Available(version) | Status::Signed(version)) = &self.checked
+            if !installed {
+                if self.available() && ui.button("前往下载").outline().clicked() {
+                    self.browser_error = open_asset(PORTABLE).is_err();
+                }
+                if ui.button("下载安装版").outline().clicked() {
+                    self.browser_error = open_asset(SETUP).is_err();
+                }
+            } else if let Some(Status::Available(version) | Status::Signed(version)) = &self.checked
                 && ui.button("打开 GitHub 发布页").clicked()
             {
                 self.browser_error = open_release(version).is_err();
@@ -217,7 +238,11 @@ impl UpdateCheck {
             }
             None => {}
         }
-        if let Some(Status::Signed(version)) = &self.checked {
+        if !installed {
+            ui.text("便携版请手动更新。安装版支持在应用内下载、验签和回退。")
+                .text_sm()
+                .muted();
+        } else if let Some(Status::Signed(version)) = &self.checked {
             if let Some(reason) = &self.install_blocked {
                 ui.text(format!("本机暂时无法自动安装。{reason}"));
             } else if self.download.is_some() {
@@ -243,20 +268,18 @@ impl UpdateCheck {
         if let Some(message) = &self.result {
             ui.text(message);
         }
-        if self.browser_error
-            && let Some(Status::Available(version) | Status::Signed(version)) = &self.checked
-        {
-            ui.text(format!("无法打开浏览器，请访问 {}", release_url(version)));
+        if self.browser_error {
+            ui.text(format!("无法打开浏览器，请访问 {RELEASES}/latest"));
         }
     }
 }
 
-fn release_url(version: &Version) -> String {
-    format!("https://github.com/newwuyu/SwitchEnvVar/releases/tag/v{version}")
+fn open_asset(file: &str) -> windows::core::Result<()> {
+    shell_open(&format!("{RELEASES}/latest/download/{file}"), "")
 }
 
 fn open_release(version: &Version) -> windows::core::Result<()> {
-    shell_open(&release_url(version), "")
+    shell_open(&format!("{RELEASES}/tag/v{version}"), "")
 }
 
 /// Route through the interactive desktop, so an elevated updater doesn't
@@ -293,8 +316,11 @@ pub(super) fn shell_open(target: &str, arguments: &str) -> windows::core::Result
 }
 
 #[cfg(test)]
-pub(super) fn mock_available_check(waker: Waker) -> UpdateCheck {
-    UpdateCheck::start_worker(waker, CHECK_INTERVAL, || {
-        Ok(Status::Signed(Version::new(1, 2, 3)))
-    })
+pub(super) fn mock_available_check(waker: Waker, edition: Edition) -> UpdateCheck {
+    UpdateCheck::start_worker(
+        waker,
+        CHECK_INTERVAL,
+        || Ok(Status::Signed(Version::new(1, 2, 3))),
+        edition,
+    )
 }

@@ -59,7 +59,7 @@ impl Release {
                 .iter()
                 .any(|asset| asset.name == name && asset.state == "uploaded" && asset.size > 0)
         };
-        Ok(if !uploaded(&package) {
+        Ok(if !uploaded(&package) && !uploaded(super::PORTABLE) {
             Status::NoCompatiblePackage
         } else if package::trusted_key().is_some()
             && [package::MANIFEST, package::SIGNATURE, package::PAYLOAD]
