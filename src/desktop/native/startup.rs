@@ -366,6 +366,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matching_login_task_follows_the_actual_executable_path() -> Result<()> {
+        let root = Path::new(r"C:\Apps\工具");
+        let task =
+            |name: &str| Startup::new(&root.join(name), &root.join("data"), "S-1-5-21-123".into());
+        let standard = task("SwitchEnv.exe")?;
+        for name in [
+            "SwitchEnvVar-update-windows-x64.exe",
+            "开发工具 & Java (1).EXE",
+        ] {
+            let original = task(name)?;
+            let xml = original.xml();
+            assert!(task(name)?.matches(&xml));
+            assert!(!standard.matches(&xml));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn task_xml_uses_the_legacy_launch_contract_including_unicode_and_root_paths() -> Result<()> {
         let task = Startup::new(
             Path::new(r"C:\App & 工具\SwitchEnv.exe"),

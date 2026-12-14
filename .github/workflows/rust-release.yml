@@ -86,7 +86,10 @@ jobs:
             exit 1
           fi
           prefix=dist/SwitchEnvVar-update-windows-x64
-          unzip -p "dist/SwitchEnvVar-${TAG#v}-windows-x64-portable.zip" SwitchEnv.exe > "$prefix.exe"
+          # A stable name for manual downloads, plus the payload URL used by
+          # existing clients. Both must match the signed portable binary.
+          unzip -p "dist/SwitchEnvVar-${TAG#v}-windows-x64-portable.zip" SwitchEnv.exe > dist/SwitchEnv.exe
+          cp dist/SwitchEnv.exe "$prefix.exe"
           if ! LC_ALL=C grep -aFq -- "$PUBLIC_KEY" "$prefix.exe"; then
             echo "The portable executable does not contain the release public key."
             exit 1
@@ -117,5 +120,10 @@ jobs:
             echo "The signed update requires an executable, manifest and signature."
             exit 1
           fi
-          gh release create "$TAG" "${packages[0]}" "${signed[@]}" --verify-tag --draft "${flags[@]}" \
+          manual=()
+          if [[ "$TAG" != *-* ]]; then
+            cmp dist/SwitchEnv.exe dist/SwitchEnvVar-update-windows-x64.exe
+            manual=(dist/SwitchEnv.exe)
+          fi
+          gh release create "$TAG" "${manual[@]}" "${packages[0]}" "${signed[@]}" --verify-tag --draft "${flags[@]}" \
             --title "SwitchEnvVar ${TAG#v}" --notes-file release-checksum.txt

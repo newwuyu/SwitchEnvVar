@@ -1,7 +1,15 @@
 #requires -Version 7.0
-param([string]$OpenSsl)
+param(
+    [string]$OpenSsl,
+    [string]$ApplicationName = 'SwitchEnv.exe'
+)
 
 $ErrorActionPreference = 'Stop'
+if ($ApplicationName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+    [IO.Path]::GetExtension($ApplicationName) -ine '.exe' -or
+    [IO.Path]::GetFileName($ApplicationName) -cne $ApplicationName) {
+    throw 'Supply a single Windows executable file name.'
+}
 $account = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($account)
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -14,7 +22,9 @@ $install = Join-Path $root 'Installed 目录'
 $data = Join-Path $install 'data'
 $release = Join-Path $root 'signed'
 $null = New-Item -ItemType Directory -Path $install,$release
-$exe = Join-Path $install 'SwitchEnv.exe'
+$exe = Join-Path $install $ApplicationName
+$processName = [IO.Path]::GetFileNameWithoutExtension($ApplicationName)
+$sibling = Join-Path $install $(if ($ApplicationName -ieq 'SwitchEnv.exe') { 'SwitchEnvVar.exe' } else { 'SwitchEnv.exe' })
 $scratch = Join-Path $install '.switchenv-update'
 $result = Join-Path $scratch 'result.txt'
 $report = Join-Path $root 'acceptance.jsonl'
@@ -66,7 +76,7 @@ function Launch-Fixture {
 }
 
 function Fixture-Processes {
-    Get-Process -Name SwitchEnv -ErrorAction SilentlyContinue |
+    [Diagnostics.Process]::GetProcessesByName($processName) |
         Where-Object { $_.Path -eq $exe }
 }
 
@@ -107,6 +117,7 @@ function Start-Update([int]$ExpectedExit) {
 
 function Verify-Preserved([string]$ExpectedHash) {
     if ((Hashed $exe) -cne $ExpectedHash) { throw 'The original EXE path does not contain the expected version.' }
+    if ((Hashed $sibling) -cne $oldHash) { throw 'The updater touched the other executable.' }
     foreach ($file in $stateHashes.Keys) {
         if ((Hashed (Join-Path $data $file)) -cne $stateHashes[$file]) { throw "Fixture data changed: $file" }
     }
@@ -127,6 +138,8 @@ try {
     Build-Fixture $tagA $exe
     Build-Fixture $tagB $candidate
     $oldHash = Hashed $exe
+    # Use identical bytes so a helper cannot pass by scanning for matching binaries.
+    Copy-Item -LiteralPath $exe -Destination $sibling
     $newHash = Hashed $candidate
     if ($oldHash -eq $newHash) { throw 'The two fixture versions produced the same binary.' }
 
@@ -149,7 +162,12 @@ try {
     Start-ScheduledTask -TaskName $task
     $null = Wait-Tray
     $stateHashes = @{}
-    foreach ($file in 'state.json','mock-environment.json') { $stateHashes[$file] = Hashed (Join-Path $data $file) }
+    '{"always_admin":false}' | Set-Content -LiteralPath (Join-Path $data 'settings.json') -Encoding utf8NoBOM
+    $null = New-Item -ItemType Directory -Path (Join-Path $data 'backups') -Force
+    Copy-Item -LiteralPath (Join-Path $data 'state.json') -Destination (Join-Path $data 'backups\20261214-120000-fixture.json')
+    foreach ($file in 'state.json','mock-environment.json','settings.json','backups\20261214-120000-fixture.json') {
+        $stateHashes[$file] = Hashed (Join-Path $data $file)
+    }
     Verify-Preserved $oldHash
     Record 'old-launch' "$tagA started from the dedicated Windows logon task."
     Stop-Fixture
@@ -233,14 +251,19 @@ try {
     # Model interruption at the point immediately after ReplaceFileW. The same
     # signed B executable and verified A backup remain at the transaction paths.
     $transaction = Join-Path $scratch 'transaction.json'
-    [ordered]@{previous_sha256=$oldHash; next_sha256=$newHash} |
-        ConvertTo-Json -Compress | Set-Content -LiteralPath $transaction -Encoding utf8NoBOM
+    $journal = [ordered]@{previous_sha256=$oldHash; next_sha256=$newHash}
+    if ($ApplicationName -ine 'SwitchEnv.exe') {
+        $journal.application = $ApplicationName
+        $journal.runner_ack = $true
+    }
+    $journal | ConvertTo-Json -Compress | Set-Content -LiteralPath $transaction -Encoding utf8NoBOM
     $null = Wait-For { (Get-ScheduledTask -TaskName $task).State -ne 'Running' } 'The fixture task did not stop.'
     Start-ScheduledTask -TaskName $task
     $null = Wait-For { !(Test-Path -LiteralPath $transaction) } 'The interrupted update was not recovered.'
     $null = Wait-Tray
     Verify-Preserved $oldHash
     Record 'interrupted-update' 'The next launch recovered the saved pre-update executable and retained the same logon task and data.'
+    Record 'original-name' "$ApplicationName retained its path. The sibling EXE, preferences, backup, configuration and logon task are intact."
 
     @{ previous=$oldHash; candidate=$newHash; report=$report } | ConvertTo-Json -Compress
 } finally {
