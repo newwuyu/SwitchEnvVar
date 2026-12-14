@@ -387,21 +387,39 @@ fn run_fixture(args: &Arguments, executable: &Path, root: &Path) -> Result<(), B
     Ok(())
 }
 
+// Setup has already obtained consent. Only a registered, protected copy may
+// prepare the adjacent data directory. No caller-controlled paths or accounts.
+fn installation_action() -> Option<crate::domain::Result<()>> {
+    let mut args = std::env::args_os().skip(1);
+    let provision = match args.next()?.to_str()? {
+        "--verify-installation" => false,
+        "--provision-installation" => true,
+        _ => return None,
+    };
+    Some((|| {
+        if args.next().is_some() || (provision && !elevated()) {
+            return Err(invalid("安装登记检查失败。"));
+        }
+        let exe = std::env::current_exe()?;
+        let _guard = install::pin_installation(&exe)?;
+        if provision {
+            let root = exe
+                .parent()
+                .ok_or_else(|| invalid("找不到安装目录。"))?
+                .join("data");
+            let sid = current_sid()?;
+            let mut store = FileStore::open(&root)?;
+            let state = store.load()?;
+            check_owner(&state, &sid)?;
+            store.prepare_adjacent_data(&sid)?;
+            store.protect_user_files(&sid, &state)?;
+        }
+        Ok(())
+    })())
+}
+
 pub fn run_candidate() -> std::process::ExitCode {
-    // Non-interactive checks for packaging and upgrade acceptance. These must
-    // never create data, launch the desktop or request elevation.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-installation"))
-    {
-        return match std::env::current_exe().and_then(|exe| {
-            installation::require_installed(&exe)?;
-            let _guard = install::pin_data_setup(&exe)?;
-            Ok(())
-        }) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(_) => std::process::ExitCode::FAILURE,
-        };
-    }
-    if let Some(result) = privileged_action() {
+    if let Some(result) = installation_action().or_else(privileged_action) {
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(_) => std::process::ExitCode::FAILURE,

@@ -126,6 +126,11 @@ pub(in crate::desktop) fn pin_data_setup(executable: &Path) -> io::Result<impl S
     permissions::check(executable, None)
 }
 
+pub(in crate::desktop) fn pin_installation(executable: &Path) -> io::Result<impl Sized> {
+    native::installation::require_installed(executable)?;
+    Layout::for_application(executable)?.trusted(false)
+}
+
 fn unsupported_path() -> io::Error {
     io::Error::other("无法确认正在运行的 EXE 路径，请从安装目录中的主程序启动。")
 }
