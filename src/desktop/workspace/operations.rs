@@ -307,12 +307,15 @@ impl Workspace {
             Confirmation::PreserveExternal(_, reason) => {
                 ("保留外部修改", reason.clone(), "保留外部修改并停用")
             }
-            Confirmation::ExportSecrets => (
+            Confirmation::ExportSecrets(profiles) => (
                 "导出包含敏感值",
-                "配置组的 JSON 导出会保存完整变量值。".into(),
+                format!(
+                    "所选的 {} 个配置组中包含敏感变量。导出的 JSON 会以明文保存完整变量值，请妥善保管。",
+                    profiles.len()
+                ),
                 "继续导出",
             ),
-            Confirmation::OverwriteExport(path) => {
+            Confirmation::OverwriteExport(path, _) => {
                 ("覆盖导出文件", format!("覆盖 {}？", path.display()), "覆盖")
             }
         };
@@ -356,8 +359,10 @@ impl Workspace {
                 );
             }
             Confirmation::PreserveExternal(action, _) => self.dispatch(ui, action, true),
-            Confirmation::ExportSecrets => self.open_file_dialog(ui, FileOperation::Export),
-            Confirmation::OverwriteExport(path) => self.export(&path),
+            Confirmation::ExportSecrets(profiles) => {
+                self.open_file_dialog(ui, FileOperation::Export(profiles))
+            }
+            Confirmation::OverwriteExport(path, profiles) => self.export(&path, profiles),
         }
     }
 
@@ -369,26 +374,10 @@ impl Workspace {
         }
     }
 
-    pub(super) fn begin_export(&mut self, ui: &mut Ui<'_>) {
-        let contains_secrets = self
-            .session
-            .state
-            .profiles
-            .iter()
-            .flat_map(|profile| &profile.entries)
-            .any(|entry| is_secret(&entry.name, &entry.value));
-        if contains_secrets {
-            self.confirmation = Some(Confirmation::ExportSecrets);
-            ui.open_dialog(CONFIRM);
-        } else {
-            self.open_file_dialog(ui, FileOperation::Export);
-        }
-    }
-
     pub(super) fn open_file_dialog(&mut self, ui: &mut Ui<'_>, operation: FileOperation) {
-        let dialog = match operation {
+        let dialog = match &operation {
             FileOperation::Import => FileDialog::open_file().title("导入配置组"),
-            FileOperation::Export => FileDialog::save_file()
+            FileOperation::Export(_) => FileDialog::save_file()
                 .title("导出配置组")
                 .file_name("switchenv-profiles.json"),
         };
@@ -397,13 +386,13 @@ impl Workspace {
     }
 
     pub(super) fn file_dialog(&mut self, ui: &mut Ui<'_>) {
-        let Some(operation) = self.file_operation else {
+        if self.file_operation.is_none() {
             return;
-        };
+        }
         let Some(outcome) = ui.file_dialog_outcome(JSON_CHOOSER) else {
             return;
         };
-        self.file_operation = None;
+        let operation = self.file_operation.take().expect("pending file dialog");
         match outcome {
             FileDialogOutcome::Chosen(paths) => {
                 let Some(mut path) = paths.first().cloned() else {
@@ -416,16 +405,17 @@ impl Workspace {
                             Err(error) => error.to_string(),
                         };
                     }
-                    FileOperation::Export => {
+                    FileOperation::Export(profiles) => {
                         if path.extension().is_none() {
                             path.set_extension("json");
                             if path.exists() {
-                                self.confirmation = Some(Confirmation::OverwriteExport(path));
+                                self.confirmation =
+                                    Some(Confirmation::OverwriteExport(path, profiles));
                                 ui.open_dialog(CONFIRM);
                                 return;
                             }
                         }
-                        self.export(&path);
+                        self.export(&path, profiles);
                     }
                 }
             }
@@ -434,8 +424,12 @@ impl Workspace {
         }
     }
 
-    fn export(&mut self, path: &std::path::Path) {
-        self.file_status = outcome(self.session.export_profiles(path), "已导出配置组");
+    fn export(&mut self, path: &std::path::Path, profiles: Vec<Profile>) {
+        let count = profiles.len();
+        self.file_status = outcome(
+            self.session.export_selection(path, profiles),
+            &format!("已导出 {count} 个配置组"),
+        );
     }
 
     pub(super) fn open_terminal(&mut self) {
