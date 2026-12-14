@@ -88,6 +88,19 @@ impl Harness {
         self.frame();
     }
 
+    fn choose_export(&mut self, labels: &[&str]) -> FrameOutput {
+        let open = self.button("导出");
+        assert!(open.file_dialog.is_none());
+        self.frame();
+        assert!(self.disabled(Role::Button, "导出所选"));
+        for label in labels {
+            self.click(label, |role| role == Role::CheckBox);
+            self.frame();
+        }
+        assert!(!self.disabled(Role::Button, "导出所选"));
+        self.button("导出所选")
+    }
+
     fn persisted(&self) -> crate::domain::State {
         FileStore::open(&self.directory).unwrap().load().unwrap()
     }
@@ -353,11 +366,11 @@ fn import_and_export_controls_round_trip_definitions_through_the_file_chooser() 
     h.assert_button_visible("导入");
     h.assert_button_visible("导出");
     let destination = h.directory.join("export.json");
-    let save = h.button("导出");
+    let save = h.choose_export(&["全选"]);
     h.choose_file(save, &destination);
     assert!(destination.is_file());
     h.frame();
-    assert!(h.displays("已导出配置组"));
+    assert!(h.displays("已导出 3 个配置组"));
 
     let open = h.button("导入");
     h.choose_file(open, &destination);
@@ -372,12 +385,154 @@ fn import_and_export_controls_round_trip_definitions_through_the_file_chooser() 
 }
 
 #[test]
+fn export_selection_omits_other_secrets_and_runtime_state_in_source_order() {
+    let mut h = Harness::new();
+    activate_java(&mut h);
+    let before = h.persisted();
+    let environment = h.directory.join("mock-environment.json");
+    let variables = fs::read(&environment).unwrap();
+    let state = &mut h.app.0.session.state;
+    state.user_sid = Some("synthetic-owner".into());
+    let skipped = &mut state.profiles[1];
+    skipped.note = "private-note".into();
+    skipped.entries[0].name = "API_TOKEN".into();
+    skipped.entries[0].value = "private-unselected-value".into();
+    assert!(!state.history.is_empty());
+    h.click("搜索配置组", |_| true);
+    h.type_text("本地代理");
+    h.click("设置", |role| role == Role::Link);
+    h.frame();
+    let save = h.choose_export(&["选择配置组 项目配置", "选择配置组 Java 工具链"]);
+    let path = h.directory.join("两组.json");
+    h.choose_file(save, &path);
+    h.frame();
+    assert!(h.displays("已导出 2 个配置组"));
+    let text = fs::read_to_string(&path).unwrap();
+    for excluded in [
+        "本地代理",
+        "private-note",
+        "API_TOKEN",
+        "private-unselected-value",
+        "synthetic-owner",
+    ] {
+        assert!(!text.contains(excluded));
+    }
+    let exported: crate::domain::State = serde_json::from_str(&text).unwrap();
+    let mut expected = crate::domain::State::default();
+    expected
+        .profiles
+        .extend([before.profiles[0].clone(), before.profiles[2].clone()]);
+    assert_eq!(exported, expected);
+    let imported = FileStore::open(&h.directory)
+        .unwrap()
+        .import_profiles(&path, &crate::domain::State::default())
+        .unwrap();
+    assert_eq!(imported.profiles.len(), 2);
+    assert_ne!(imported.profiles[0].id, before.profiles[0].id);
+    assert_eq!(imported.active_profile_ids().count(), 0);
+    assert_eq!(h.persisted(), before);
+    assert_eq!(fs::read(&environment).unwrap(), variables);
+}
+
+#[test]
+fn export_keeps_the_confirmed_selection_through_secret_and_overwrite_prompts() {
+    let mut h = Harness::new();
+    let path = h.directory.join("selected.json");
+    fs::write(&path, "previous").unwrap();
+    let selected = &mut h.app.0.session.state.profiles[0];
+    selected.entries[0].name = "API_TOKEN".into();
+    let expected = selected.clone();
+    h.click("设置", |role| role == Role::Link);
+    h.frame();
+    assert!(
+        h.choose_export(&["选择配置组 Java 工具链"])
+            .file_dialog
+            .is_none()
+    );
+    h.frame();
+    assert!(h.displays("导出包含敏感值"));
+    let save = h.button("继续导出");
+    h.app.0.session.state.profiles[0].entries[0].value = "later-secret".into();
+    h.choose_file(save, &path.with_extension(""));
+    h.frame();
+    assert!(h.displays("覆盖导出文件"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "previous");
+    h.button("覆盖");
+    h.frame();
+    assert!(h.displays("已导出 1 个配置组"));
+    let exported: crate::domain::State = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(exported.profiles, [expected]);
+}
+
+#[test]
+fn export_picker_handles_empty_lists_mixed_selection_and_cancel_at_minimum_size() {
+    let mut h = Harness::new();
+    h.target = Offscreen::new(880., 480., 1.).unwrap();
+    h.frame();
+    h.click("设置", |role| role == Role::Link);
+    h.app.0.session.state.profiles.clear();
+    h.frame();
+    assert!(h.disabled(Role::Button, "导出"));
+    let path = h.directory.join("empty.json");
+    let store = FileStore::open(&h.directory).unwrap();
+    assert!(store.export_selection(&path, Vec::new()).is_err());
+    assert!(!path.exists());
+    let long_name = "中文开发环境".repeat(25);
+    let state = &mut h.app.0.session.state;
+    state.create_profile(&long_name, "").unwrap();
+    for i in 1..=30 {
+        state.create_profile(&format!("测试组 {i}"), "").unwrap();
+    }
+    h.frame();
+    h.button("导出");
+    h.frame();
+    h.assert_button_visible("取消");
+    h.assert_button_visible("导出所选");
+    for (label, count) in [
+        (format!("选择配置组 {long_name}"), 1),
+        ("全选".into(), 31),
+        ("全选".into(), 0),
+        ("全选".into(), 31),
+    ] {
+        h.click(&label, |role| role == Role::CheckBox);
+        h.frame();
+        assert!(h.displays(&format!("已选 {count} / 31 组")));
+        assert_eq!(h.disabled(Role::Button, "导出所选"), count == 0);
+    }
+    h.context.input.pointer = Some((320., 220.));
+    h.context.input.scroll = 1200.;
+    h.frame();
+    h.frame();
+    h.click("选择配置组 测试组 30", |role| {
+        role == Role::CheckBox
+    });
+    h.frame();
+    assert!(h.displays("已选 30 / 31 组"));
+    h.assert_button_visible("导出所选");
+    h.context.input.keys.push(Key::Escape);
+    h.frame();
+    h.frame();
+    assert!(h.app.0.export_selection.is_none());
+    let save = h.choose_export(&["全选"]);
+    let (id, _) = save.file_dialog.unwrap();
+    h.context.input.file_dialog = Some((id, Vec::new()));
+    h.frame();
+    assert!(h.app.0.file_operation.is_none());
+    h.button("导出");
+    h.frame();
+    assert!(h.displays("已选 0 / 31 组"));
+    assert!(h.button("取消").file_dialog.is_none());
+    h.frame();
+    assert!(h.app.0.export_selection.is_none());
+}
+
+#[test]
 fn file_transfer_stays_in_settings_and_warns_before_exporting_secrets() {
     let mut h = Harness::new();
     h.app.0.session.state.profiles[0].entries[0].name = "API_TOKEN".into();
     h.click("设置", |r| r == Role::Link);
     h.frame();
-    let first = h.button("导出");
+    let first = h.choose_export(&["选择配置组 Java 工具链"]);
     assert!(first.file_dialog.is_none());
     h.frame();
     assert!(h.displays("导出包含敏感值"));
@@ -565,7 +720,7 @@ fn safety_export_cannot_overwrite_the_store_or_its_recovery_files() {
     let target = h.directory.join("state.json");
     h.click("设置", |r| r == Role::Link);
     h.frame();
-    let selection = h.button("导出");
+    let selection = h.choose_export(&["选择配置组 本地代理"]);
     h.choose_file(selection, &target);
     h.frame();
     assert!(!h.app.0.file_status.is_empty());

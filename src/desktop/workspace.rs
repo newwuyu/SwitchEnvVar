@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,12 +8,13 @@ use super::session::{Commit, Session};
 use super::shell::TrayGroup;
 use super::variables::{Row, TableAction, VariableTable, is_secret, scope_name, shown_value};
 use crate::domain::{
-    Entry, Error, Location, Mode, MoveRequest, Plan, Result, SYSTEM, Scope, USER, Variable,
-    conflict, disable_all, edit, invalid, move_batch, prioritize, protected_name, set_enabled,
-    undo,
+    Entry, Error, Location, Mode, MoveRequest, Plan, Profile, Result, SYSTEM, Scope, USER,
+    Variable, conflict, disable_all, edit, invalid, move_batch, prioritize, protected_name,
+    set_enabled, undo,
 };
 
 mod editors;
+mod export;
 mod operations;
 mod preview;
 mod settings;
@@ -25,6 +27,7 @@ const PREVIEW: &str = "change-preview";
 const MOVE: &str = "move-variables";
 const CONFIRM: &str = "confirm-action";
 const HELP: &str = "help";
+const EXPORT: &str = "export-profiles";
 const JSON_CHOOSER: &str = "profiles-json";
 const PROGRESS_DELAY: Duration = Duration::from_millis(180);
 
@@ -66,8 +69,8 @@ enum Confirmation {
     RemoveProfile(String),
     RemoveGroupEntry(String, Scope, String),
     PreserveExternal(Action, String),
-    ExportSecrets,
-    OverwriteExport(PathBuf),
+    ExportSecrets(Vec<Profile>),
+    OverwriteExport(PathBuf, Vec<Profile>),
 }
 
 #[derive(Default, PartialEq, Clone)]
@@ -94,10 +97,9 @@ impl Preview {
     }
 }
 
-#[derive(Clone, Copy)]
 enum FileOperation {
     Import,
-    Export,
+    Export(Vec<Profile>),
 }
 
 pub(super) struct Workspace {
@@ -112,6 +114,7 @@ pub(super) struct Workspace {
     profile_editor: Option<ProfileEditor>,
     variable_editor: Option<EntryEditor>,
     confirmation: Option<Confirmation>,
+    export_selection: Option<BTreeSet<String>>,
     file_operation: Option<FileOperation>,
     file_status: String,
     scope_filter: Option<Scope>,
@@ -146,6 +149,7 @@ impl Workspace {
             profile_editor: None,
             variable_editor: None,
             confirmation: None,
+            export_selection: None,
             file_operation: None,
             file_status: String::new(),
             scope_filter: None,
@@ -271,6 +275,7 @@ impl Workspace {
             || self.movement.is_some()
             || self.pending_preview.is_some()
             || self.confirmation.is_some()
+            || self.export_selection.is_some()
             || self.file_operation.is_some()
         {
             return false;
@@ -293,6 +298,7 @@ impl Workspace {
             MOVE,
             PREVIEW,
             CONFIRM,
+            EXPORT,
             HELP,
         ]
         .iter()
@@ -425,6 +431,7 @@ impl Workspace {
         self.profile_dialog(ui);
         self.variable_dialog(ui);
         self.confirm_dialog(ui);
+        self.export_dialog(ui);
         self.move_dialog(ui);
         self.preview_dialog(ui);
         self.file_dialog(ui);
@@ -956,9 +963,13 @@ impl Workspace {
 }
 
 fn dialog_buttons(ui: &mut Ui<'_>, id: &str, label: &str) -> bool {
+    dialog_buttons_enabled(ui, id, label, true)
+}
+
+fn dialog_buttons_enabled(ui: &mut Ui<'_>, id: &str, label: &str, enabled: bool) -> bool {
     ui.row().w_fill().gap(8).justify_end().children(|ui| {
         let cancelled = ui.button("取消").outline().clicked();
-        let confirmed = ui.button(label).primary().clicked();
+        let confirmed = ui.button(label).primary().disabled(!enabled).clicked();
         if cancelled || confirmed {
             ui.close_dialog(id);
         }

@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
 };
 
-use crate::domain::{Pending, Result, State, conflict, invalid, invariant_uppercase};
+use crate::domain::{Pending, Profile, Result, State, conflict, invalid, invariant_uppercase};
 use crate::engine::Store;
 
 #[cfg(feature = "windows-integration")]
@@ -85,10 +85,17 @@ impl FileStore {
     }
 
     pub fn export_profiles(&self, path: &Path, source: &State) -> Result<()> {
+        self.export_selection(path, source.profiles.clone())
+    }
+
+    pub(crate) fn export_selection(&self, path: &Path, profiles: Vec<Profile>) -> Result<()> {
         self.check_export_path(path)?;
         self.check_export_path(&with_suffix(path, ".bak"))?;
+        if profiles.is_empty() {
+            return Err(invalid("请至少选择一个配置组。"));
+        }
         let mut exported = State::default();
-        exported.profiles.clone_from(&source.profiles);
+        exported.profiles = profiles;
         write_json(path, &exported)
     }
 

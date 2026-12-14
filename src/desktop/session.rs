@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use cpui::Waker;
 
-use crate::domain::{Error, Pending, Plan, Result, Snapshot, State, invalid};
+use crate::domain::{Error, Pending, Plan, Profile, Result, Snapshot, State, invalid};
 use crate::engine::{Engine, Environment, Recovery, Store};
 use crate::store::FileStore;
 
@@ -174,8 +174,8 @@ impl Session {
         })
     }
 
-    pub(super) fn export_profiles(&self, path: &Path) -> Result<()> {
-        self.backend()?.store.export_profiles(path, &self.state)
+    pub(super) fn export_selection(&self, path: &Path, profiles: Vec<Profile>) -> Result<()> {
+        self.backend()?.store.export_selection(path, profiles)
     }
 
     pub(super) fn preview_recovery(&mut self) -> Result<Option<Recovery>> {

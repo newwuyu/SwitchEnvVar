@@ -118,7 +118,7 @@ impl Workspace {
                     .p(padding)
                     .gap(8)
                     .children(|ui| {
-                        ui.text("导入后不会自动启用。导出的 JSON 包含完整变量值。")
+                        ui.text("导入后不会自动启用。可勾选配置组导出为 JSON。")
                             .w_fill()
                             .text_sm()
                             .muted();
@@ -131,7 +131,13 @@ impl Workspace {
                             self.file_status.clear();
                             self.open_file_dialog(ui, FileOperation::Import);
                         }
-                        if ui.button("导出").outline().disabled(busy).clicked() {
+                        let empty = self.session.state.profiles.is_empty();
+                        if ui
+                            .button("导出")
+                            .outline()
+                            .disabled(busy || empty)
+                            .clicked()
+                        {
                             self.file_status.clear();
                             self.begin_export(ui);
                         }
