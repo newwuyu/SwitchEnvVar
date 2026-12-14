@@ -160,6 +160,79 @@ impl Drop for Harness {
 
 #[cfg(feature = "windows-integration")]
 #[test]
+#[ignore = "requires disposable GitHub Windows runner and the installer's isolated task"]
+fn hosted_startup_transfer_cancel_then_confirm() {
+    use crate::desktop::native::{Startup, installation};
+    assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").unwrap(),
+        "github-hosted"
+    );
+    assert!(super::admin_token());
+    let base = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap())
+        .canonicalize()
+        .unwrap();
+    let root = PathBuf::from(std::env::var_os("SWITCHENV_TASK_TEST_ROOT").unwrap());
+    assert_eq!(root.canonicalize().unwrap().parent(), Some(base.as_path()));
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("SwitchEnvVar-QA-")
+    );
+    let dir = root.join("自定义位置").join("SwitchEnvVar");
+    let exe = dir.join("开发环境 (1).exe");
+    let old = root.join("portable").join("SwitchEnv.exe");
+    installation::require_installed(&exe).unwrap();
+    let sid = crate::desktop::windows_sid().unwrap();
+    let portable = Startup::new(&old, &old.parent().unwrap().join("data"), sid.clone()).unwrap();
+    let installed = Startup::new(&exe, &dir.join("data"), sid).unwrap();
+    assert!(portable.enabled().unwrap());
+    let mut h = Harness::new();
+    h.target = Offscreen::new(880., 480., 1.).unwrap();
+    h.app.0.session.demo = false;
+    h.app.0.enable_startup_controls(installed, Ok(()));
+    h.app.0.page = Page::Settings;
+    h.frame();
+    let before = h
+        .app
+        .0
+        .login_startup
+        .as_ref()
+        .unwrap()
+        .0
+        .propose(true)
+        .unwrap();
+    for confirm in [false, true] {
+        h.click("开机自启", |role| role == Role::Switch);
+        h.frame();
+        assert!(h.displays("切换开机自启"), "{}", h.app.0.settings_status);
+        assert!(h.displays(&old.to_string_lossy()) && h.displays(&exe.to_string_lossy()));
+        h.assert_button_visible("取消");
+        h.assert_button_visible("切换到当前程序");
+        h.button(if confirm {
+            "切换到当前程序"
+        } else {
+            "取消"
+        });
+        h.frame();
+        assert_eq!(portable.enabled().unwrap(), !confirm);
+        assert_eq!(
+            h.app.0.login_startup.as_ref().unwrap().1,
+            Some(confirm),
+            "{}",
+            h.app.0.settings_status
+        );
+    }
+    // Reusing the original confirmation after a change must be rejected.
+    let installed = &h.app.0.login_startup.as_ref().unwrap().0;
+    assert!(installed.apply(&before).is_err());
+    assert!(installed.enabled().unwrap());
+    assert!(old.is_file());
+}
+
+#[cfg(feature = "windows-integration")]
+#[test]
 fn settings_consolidate_startup_help_and_signed_updates() {
     let mut harness = Harness::new();
     harness.target = Offscreen::new(880., 480., 1.).unwrap();

@@ -123,6 +123,41 @@ try {
     Run-Check $exe @('--verify-installation') 'still-installed'
     Verify-Preserved
     Require-Result ((Export-ScheduledTask -TaskName $taskName -TaskPath '\') -ceq $xml) 'Existing logon task changed.'
+
+    # All changes below are to the disposable per-SID fixture created above.
+    $brand='SwitchEnvVar 登录后驻留托盘，启动权限由应用设置决定。'
+    $legacyArgs='--startup --expected-user-sid "'+$sid+'"'
+    $previous=New-ScheduledTaskAction -Execute $loose -WorkingDirectory $portable -Argument $legacyArgs
+    function Replace-FixtureTask($entry,[string]$description){
+        $null=Register-ScheduledTask -TaskName $taskName -Action $entry -Trigger $trigger -Principal $principal -Description $description -Force
+    }
+    function Check-UnchangedTask([string]$step){
+        $before=Export-ScheduledTask -TaskName $taskName -TaskPath '\'
+        Install-Test $install $step
+        Require-Result ((Export-ScheduledTask -TaskName $taskName -TaskPath '\') -ceq $before) "Task modified in $step"
+        Verify-Preserved
+    }
+    Replace-FixtureTask $previous $brand
+    Check-UnchangedTask 'silent-keeps-live-previous-copy'
+    $env:SWITCHENV_TASK_TEST_ROOT=$root
+    & cargo test --locked --features windows-integration --target x86_64-pc-windows-msvc --lib hosted_startup_transfer_cancel_then_confirm -- --ignored
+    if ($LASTEXITCODE) { throw 'UI transfer acceptance failed.' }
+    Require-Result ((Get-ScheduledTask -TaskName $taskName).Actions[0].Execute -eq $exe) 'Confirmation did not redirect login.'
+    'PASS settings-cancel-confirm-and-stale-confirmation'
+    $gone=Join-Path $portable '旧程序 (2).exe'
+    $missing=New-ScheduledTaskAction -Execute $gone -WorkingDirectory $portable -Argument $legacyArgs
+    Replace-FixtureTask $missing 'Other product'
+    Check-UnchangedTask 'foreign-task-untouched'
+    Replace-FixtureTask $missing $brand
+    $null=Disable-ScheduledTask -TaskName $taskName
+    Check-UnchangedTask 'disabled-task-not-revived'
+    $null=Enable-ScheduledTask -TaskName $taskName
+    Install-Test $install 'repair-stale-task'
+    $repaired=Get-ScheduledTask -TaskName $taskName -TaskPath '\'
+    Require-Result ($repaired.Actions.Count -eq 1 -and $repaired.Actions[0].Execute -eq $exe -and
+        $repaired.Actions[0].WorkingDirectory -eq $install -and $repaired.Actions[0].Arguments -ceq $legacyArgs -and
+        $repaired.State -ne 'Disabled' -and $repaired.Principal.RunLevel -eq 'Limited') 'Wrong repaired task.'
+    Verify-Preserved
     Uninstall-Test $install 'uninstall-keep' $false
     Require-Result (!(Test-Path -LiteralPath $exe) -and !(Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) 'Stale EXE or login task.'
     $registered=$false

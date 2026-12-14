@@ -61,6 +61,8 @@ enum Action {
 }
 
 enum Confirmation {
+    #[cfg(feature = "windows-integration")]
+    SwitchStartup(super::native::LoginChange),
     RemoveProfile(String),
     RemoveGroupEntry(String, Scope, String),
     PreserveExternal(Action, String),

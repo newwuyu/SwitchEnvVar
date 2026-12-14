@@ -163,6 +163,31 @@ impl Workspace {
         });
     }
 
+    #[cfg(feature = "windows-integration")]
+    pub(super) fn apply_startup(&mut self, change: crate::desktop::native::LoginChange) {
+        let Some((startup, state)) = &mut self.login_startup else {
+            return;
+        };
+        let result = startup.apply(&change);
+        *state = startup.enabled().ok();
+        self.settings_status = match result {
+            Ok(()) if *state == Some(change.enabled) => {
+                if change.repair {
+                    "已修复失效的开机自启任务。"
+                } else if change.question.is_some() {
+                    "开机自启已切换到当前程序。"
+                } else if change.enabled {
+                    "已开启登录自启。"
+                } else {
+                    "已关闭登录自启。"
+                }
+            }
+            .into(),
+            Ok(()) => "登录任务变更后未能核实，请重新检查。".into(),
+            Err(error) => error.to_string(),
+        };
+    }
+
     fn startup_toggle(&mut self, ui: &mut Ui<'_>, high: bool) -> Option<bool> {
         #[cfg(feature = "windows-integration")]
         if let Some((startup, state)) = &mut self.login_startup {
@@ -173,20 +198,20 @@ impl Workspace {
                 "登录 Windows 后自动驻留托盘。修改登录任务需要管理员确认。"
             };
             if toggle(ui, "开机自启", note, &mut enabled, state.is_none()) {
-                let result = startup.set_enabled(enabled);
-                *state = startup.enabled().ok();
-                self.settings_status = match result {
-                    Ok(()) if *state == Some(enabled) => if enabled {
-                        "已开启登录自启。"
-                    } else {
-                        "已关闭登录自启。"
+                self.settings_status.clear();
+                match startup.propose(enabled) {
+                    Ok(change) if change.question.is_some() => {
+                        self.confirmation = Some(super::Confirmation::SwitchStartup(change));
+                        ui.open_dialog(super::CONFIRM);
                     }
-                    .into(),
-                    Ok(()) => "登录任务变更后未能核实，请重新检查。".into(),
-                    Err(error) => error.to_string(),
-                };
+                    Ok(change) => self.apply_startup(change),
+                    Err(error) => {
+                        *state = startup.enabled().ok();
+                        self.settings_status = error.to_string();
+                    }
+                }
             }
-            return *state;
+            return self.login_startup.as_ref().and_then(|(_, state)| *state);
         }
         let _ = high;
         toggle(

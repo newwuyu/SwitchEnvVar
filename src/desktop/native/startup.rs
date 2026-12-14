@@ -2,12 +2,14 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 
 use roxmltree::{Document, Node};
+use sha2::{Digest, Sha256};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
 use windows::Win32::System::TaskScheduler::{
-    ITaskFolder, ITaskService, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN, TaskScheduler,
+    ITaskFolder, ITaskService, TASK_CREATE, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_UPDATE, TaskScheduler,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VariantClear};
 use windows::core::BSTR;
@@ -19,7 +21,17 @@ use super::bootstrap::{elevated, quote, same_user};
 use super::registry::{LEGACY_RUN, RegistryKey};
 use crate::domain::{Result, invalid, invariant_uppercase};
 
+mod ownership;
+use ownership::Target;
+
 const NAMESPACE: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+
+pub(in crate::desktop) struct LoginChange {
+    pub enabled: bool,
+    pub question: Option<String>,
+    pub repair: bool,
+    revision: String,
+}
 
 pub(in crate::desktop) struct Startup {
     sid: String,
@@ -32,7 +44,7 @@ pub(in crate::desktop) struct Startup {
 }
 
 impl Startup {
-    pub(super) fn new(executable: &Path, data: &Path, sid: String) -> Result<Self> {
+    pub(in crate::desktop) fn new(executable: &Path, data: &Path, sid: String) -> Result<Self> {
         let directory = executable
             .parent()
             .ok_or_else(|| invalid("找不到程序目录。"))?;
@@ -60,30 +72,91 @@ impl Startup {
         Ok(read(&folder, &self.name)?.is_some_and(|(enabled, xml)| enabled && self.matches(&xml)))
     }
 
-    pub(in crate::desktop) fn set_enabled(&self, enabled: bool) -> Result<()> {
-        if !elevated() {
-            super::bootstrap::run_action(
-                &std::env::current_exe()?,
-                &[
-                    "--manage-login".into(),
-                    self.sid.clone(),
-                    self.data.clone(),
-                    enabled.to_string(),
-                ],
-                "未能修改登录任务，请检查当前账号和程序路径。",
-            )?;
-            if self.enabled()? != enabled {
-                return Err(invalid("登录任务状态与请求不符。"));
+    fn plan(&self, previous: Option<&(bool, String)>, enabled: bool) -> Result<LoginChange> {
+        let mut question = None;
+        let mut repair = false;
+        if let Some((_, xml)) = previous {
+            match self.target(xml) {
+                Some(Target::Here) => {}
+                Some(Target::Earlier(old)) if enabled => {
+                    if old.safe_to_repair(&self.data) {
+                        repair = true;
+                    } else {
+                        question = Some(old.prompt(&self.executable, &self.data));
+                    }
+                }
+                Some(Target::Earlier(_)) => {
+                    return Err(invalid("自启指向另一份程序，原任务已保留。"));
+                }
+                None => {
+                    return Err(invalid(
+                        "无法确认同名登录任务属于当前账号的 SwitchEnvVar，已保留原任务。请在任务计划程序中核对操作和登录账号。",
+                    ));
+                }
             }
-            return Ok(());
+        }
+        // Do not carry the old task definition over the UAC boundary. Re-read
+        // and compare it (including file availability) before changing anything.
+        let revision = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            &self.executable,
+            &self.data,
+            enabled,
+            previous,
+            repair,
+            &question,
+        ))?));
+        Ok(LoginChange {
+            enabled,
+            question,
+            repair,
+            revision,
+        })
+    }
+
+    pub(in crate::desktop) fn propose(&self, enabled: bool) -> Result<LoginChange> {
+        let (_apartment, folder) = open_folder()?;
+        self.plan(read(&folder, &self.name)?.as_ref(), enabled)
+    }
+
+    pub(in crate::desktop) fn apply(&self, change: &LoginChange) -> Result<()> {
+        if elevated() {
+            return self.apply_verified(change.enabled, &change.revision);
+        }
+        super::bootstrap::run_action(
+            &std::env::current_exe()?,
+            &[
+                "--manage-login".into(),
+                self.sid.clone(),
+                self.data.clone(),
+                change.enabled.to_string(),
+                change.revision.clone(),
+            ],
+            "未能修改登录任务。原任务或程序路径可能已变化，请刷新后重试。",
+        )?;
+        if self.enabled()? != change.enabled {
+            return Err(invalid("登录任务状态与请求不符。"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_verified(&self, enabled: bool, revision: &str) -> Result<()> {
+        if !elevated() {
+            return Err(invalid("修改登录任务需要管理员权限。"));
         }
         let (_apartment, folder) = open_folder()?;
         let previous = read(&folder, &self.name)?;
-        if previous.as_ref().is_some_and(|(_, xml)| !self.matches(xml)) {
-            return Err(invalid("已有登录任务不属于当前安装，请先核对原程序路径。"));
+        if self.plan(previous.as_ref(), enabled)?.revision != revision {
+            return Err(invalid(
+                "登录任务或程序位置已变化，已取消本次操作。请重新确认。",
+            ));
         }
         if enabled {
-            self.register(&folder, &self.xml())?;
+            let mode = if previous.is_some() {
+                TASK_UPDATE.0
+            } else {
+                TASK_CREATE.0
+            };
+            self.register_mode(&folder, &self.xml(), mode)?;
         } else if previous.is_some() {
             delete(&folder, &self.name)?;
         }
@@ -104,30 +177,73 @@ impl Startup {
         Ok(())
     }
 
+    // Setup is non-interactive unless the wizard explicitly allows a question.
+    // A disabled task, another product's task or a different user is left alone.
+    pub(super) fn reconcile_installation(&self, interactive: bool) -> Result<()> {
+        let (_apartment, folder) = open_folder()?;
+        let previous = read(&folder, &self.name)?;
+        let Some((true, xml)) = &previous else {
+            return Ok(());
+        };
+        if self.matches(xml) {
+            return Ok(());
+        }
+        let Ok(change) = self.plan(previous.as_ref(), true) else {
+            return Ok(());
+        };
+        if let Some(message) = &change.question
+            && (!interactive || !ownership::confirm_installation(message))
+        {
+            return Ok(());
+        }
+        self.apply(&change)
+    }
+
     /// Changing an existing login task is part of the in-place handoff. If
     /// Explorer cannot start the ordinary desktop, retain the old task for rollback.
     pub(super) fn migrate_and_launch(&self, launch: impl FnOnce() -> Result<()>) -> Result<()> {
         let (_apartment, folder) = open_folder()?;
-        let old = read(&folder, &self.name)?.and_then(|(enabled, xml)| {
-            (enabled && self.matches(&xml) && xml.contains("HighestAvailable")).then_some(xml)
-        });
-        self.migrate_legacy()?;
+        let old = read(&folder, &self.name)?;
+        let migrated = self.migrate(old.as_ref())?;
+        let installed = if migrated {
+            read(&folder, &self.name)?
+        } else {
+            None
+        };
         let result = launch();
         if result.is_err()
-            && let Some(xml) = old
-            && let Some((true, current)) = read(&folder, &self.name)?
-            && self.matches(&current)
-            && !current.contains("HighestAvailable")
+            && let Some((true, xml)) = old
+            && let Some((true, ref current)) = installed
+            && self.matches(current)
+            && read(&folder, &self.name)? == installed
         {
-            self.register(&folder, &xml)?;
+            self.register_mode(&folder, &xml, TASK_UPDATE.0)?;
         }
         result
     }
 
     pub(super) fn migrate_legacy(&self) -> Result<()> {
         let (_apartment, folder) = open_folder()?;
-        if let Some((true, xml)) = read(&folder, &self.name)?
-            && self.matches(&xml)
+        self.migrate(read(&folder, &self.name)?.as_ref()).map(drop)
+    }
+
+    fn migrate(&self, previous: Option<&(bool, String)>) -> Result<bool> {
+        // An ordinary launch never prompts or takes over a live second copy.
+        if matches!(previous, Some((false, _))) {
+            return Ok(false);
+        }
+        if elevated()
+            && matches!(previous, Some((true, _)))
+            && super::installation::Edition::at(Path::new(&self.executable))
+                == super::installation::Edition::Installed
+            && let Ok(change) = self.plan(previous, true)
+            && change.repair
+        {
+            self.apply(&change)?;
+            return Ok(true);
+        }
+        if let Some((true, xml)) = previous
+            && self.matches(xml)
             && xml.contains("HighestAvailable")
         {
             if !elevated() {
@@ -135,16 +251,16 @@ impl Startup {
                     "旧登录任务仍以管理员身份启动，请在设置中重新设置开机自启。",
                 ));
             }
-            return self.set_enabled(true);
+            self.apply(&self.plan(previous, true)?)?;
+            return Ok(true);
         }
         let Some(key) = RegistryKey::open(HKEY_CURRENT_USER, LEGACY_RUN, KEY_QUERY_VALUE)? else {
-            return Ok(());
+            return Ok(false);
         };
         if !self.owns_legacy(&key)? {
-            return Ok(());
+            return Ok(false);
         }
-        let (_apartment, folder) = open_folder()?;
-        if read(&folder, &self.name)?.is_some_and(|(_, xml)| !self.matches(&xml)) {
+        if previous.is_some_and(|(_, xml)| !self.matches(xml)) {
             return Err(invalid("旧 Run 登录项仍保留，已有登录任务属于其他目录。"));
         }
         if !elevated() {
@@ -152,7 +268,8 @@ impl Startup {
                 "检测到旧登录项，请在设置中开启开机自启以完成升级。",
             ));
         }
-        self.set_enabled(true)
+        self.apply(&self.plan(previous, true)?)?;
+        Ok(true)
     }
 
     fn owns_legacy(&self, key: &RegistryKey) -> Result<bool> {
@@ -179,6 +296,10 @@ impl Startup {
     }
 
     fn register(&self, folder: &ITaskFolder, xml: &str) -> Result<()> {
+        self.register_mode(folder, xml, TASK_CREATE_OR_UPDATE.0)
+    }
+
+    fn register_mode(&self, folder: &ITaskFolder, xml: &str, mode: i32) -> Result<()> {
         let account = StringVariant::new(&self.sid);
         let permissions = StringVariant::new(&format!(
             "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{})",
@@ -188,7 +309,7 @@ impl Startup {
             folder.RegisterTask(
                 &BSTR::from(self.name.as_str()),
                 &BSTR::from(xml),
-                TASK_CREATE_OR_UPDATE.0,
+                mode,
                 &account.0,
                 &VARIANT::default(),
                 TASK_LOGON_INTERACTIVE_TOKEN,
@@ -200,30 +321,7 @@ impl Startup {
     }
 
     fn matches(&self, xml: &str) -> bool {
-        let Ok(doc) = Document::parse(xml) else {
-            return false;
-        };
-        let task = doc.root_element();
-        let Some(principal) = single(task, "Principals", "Principal") else {
-            return false;
-        };
-        let Some(trigger) = single(task, "Triggers", "LogonTrigger") else {
-            return false;
-        };
-        let Some(action) = single(task, "Actions", "Exec") else {
-            return false;
-        };
-        same_user(text(principal, "UserId"), &self.sid)
-            && same_user(text(trigger, "UserId"), &self.sid)
-            && matches!(
-                text(principal, "RunLevel"),
-                "LeastPrivilege" | "HighestAvailable" | ""
-            )
-            && text(principal, "LogonType") == "InteractiveToken"
-            && text(trigger, "Enabled") != "false"
-            && same_text(text(action, "Command"), &self.executable)
-            && same_text(text(action, "Arguments"), &self.args)
-            && same_text(text(action, "WorkingDirectory"), &self.working_directory)
+        matches!(self.target(xml), Some(Target::Here))
     }
 
     fn xml(&self) -> String {
@@ -274,11 +372,14 @@ fn escape(value: &str) -> String {
 }
 
 fn single<'a, 'i>(parent: Node<'a, 'i>, container: &str, child: &str) -> Option<Node<'a, 'i>> {
-    let mut nodes = parent
+    let mut groups = parent
         .children()
-        .find(|node| node.has_tag_name((NAMESPACE, container)))?
-        .children()
-        .filter(Node::is_element);
+        .filter(|node| node.has_tag_name((NAMESPACE, container)));
+    let group = groups.next()?;
+    if groups.next().is_some() {
+        return None;
+    }
+    let mut nodes = group.children().filter(Node::is_element);
     let node = nodes.next()?;
     (nodes.next().is_none() && node.has_tag_name((NAMESPACE, child))).then_some(node)
 }
@@ -364,6 +465,91 @@ impl Drop for StringVariant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ownership_requires_the_original_task_contract() -> Result<()> {
+        let sid = "S-1-5-21-123".to_owned();
+        let current = Startup::new(
+            Path::new(r"C:\Now\SwitchEnv.exe"),
+            Path::new(r"C:\Now\data"),
+            sid.clone(),
+        )?;
+        let old = Startup::new(
+            Path::new(r"C:\Old\旧程序.exe"),
+            Path::new(r"C:\Old\data"),
+            sid,
+        )?;
+        let xml = old.xml();
+        let legacy = xml
+            .replace(
+                "SwitchEnvVar 登录后驻留托盘，启动权限由应用设置决定。",
+                "SwitchEnv：当前账号登录后以管理员权限驻留托盘。",
+            )
+            .replace("LeastPrivilege", "HighestAvailable");
+        assert!(matches!(current.target(&legacy), Some(Target::Earlier(_))));
+        assert!(current.matches(&current.xml().replace("\"S-1-5-21-123\"", "S-1-5-21-123")));
+        for bad in [
+            xml.replace("SwitchEnvVar 登录后", "Unknown "),
+            xml.replace("--startup", "--startup --hidden-payload"),
+            xml.replace("--expected-user-sid", "--different-owner"),
+            xml.replace("S-1-5-21-123", "S-1-5-21-124"),
+            xml.replace("InteractiveToken", "Password"),
+            xml.replace(
+                "</Actions>",
+                "<Exec><Command>other.exe</Command></Exec></Actions>",
+            ),
+            xml.replace("</Triggers>", "<TimeTrigger/></Triggers>"),
+            xml.replace("<WorkingDirectory>C:", "<WorkingDirectory>D:"),
+            xml.replace(
+                "<Enabled>true</Enabled><UserId>",
+                "<Enabled>false</Enabled><UserId>",
+            ),
+            xml.replace("旧程序.exe", "other.cmd"),
+            String::from("invalid"),
+        ] {
+            assert!(current.plan(Some(&(true, bad)), true).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn different_explicit_data_directory_always_needs_confirmation() -> Result<()> {
+        let sid = "S-1-5-21-123".to_owned();
+        let exe = Path::new(r"C:\Old\SwitchEnv.exe");
+        let current = Startup::new(exe, Path::new(r"C:\Old\data"), sid.clone())?;
+        let old = Startup::new(exe, Path::new(r"D:\自定义目录"), sid)?;
+        let stored = (true, old.xml());
+        let change = current.plan(Some(&stored), true)?;
+        assert!(!change.repair);
+        let question = change.question.unwrap();
+        assert!(question.contains(&old.data) && question.contains(&current.data));
+        assert!(!current.migrate(Some(&(false, old.xml())))?);
+        Ok(())
+    }
+
+    #[test]
+    fn old_startup_uses_both_paths_until_the_old_executable_is_removed() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("switchenv-login-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let old_path = root.join("便携版 (1).exe");
+        let new_path = root.join("安装版").join("SwitchEnv.exe");
+        let sid = "S-1-5-21-123".to_owned();
+        let old = Startup::new(&old_path, &root.join("data"), sid.clone())?;
+        let current = Startup::new(&new_path, &root.join("安装版\\data"), sid)?;
+        let task = (true, old.xml());
+        assert!(!current.matches(&task.1));
+        std::fs::write(&old_path, b"fixture")?;
+        let prompt = current.plan(Some(&task), true)?;
+        let message = prompt.question.as_ref().unwrap();
+        assert!(message.contains(&old.executable) && message.contains(&current.executable));
+        assert!(current.plan(Some(&task), false).is_err());
+        std::fs::remove_file(&old_path)?;
+        let repair = current.plan(Some(&task), true)?;
+        assert!(repair.question.is_none() && repair.repair);
+        assert_ne!(prompt.revision, repair.revision);
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
 
     #[test]
     fn matching_login_task_follows_the_actual_executable_path() -> Result<()> {
