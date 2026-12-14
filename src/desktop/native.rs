@@ -18,7 +18,7 @@ use crate::store::FileStore;
 pub(super) use bootstrap::authorize_update;
 use bootstrap::{current_sid, elevated, request_elevation};
 use registry::RegistryEnvironment;
-pub(super) use startup::Startup;
+pub(super) use startup::{LoginChange, Startup};
 pub(super) use terminal::open_fresh_terminal;
 
 const TITLE: &str = "SwitchEnvVar · Windows 环境变量管理与切换";
@@ -335,9 +335,9 @@ fn privileged_action() -> Option<crate::domain::Result<()>> {
                 prepare_store(&root, &sid, true)?;
                 Startup::new(&executable, &root, sid)?.migrate_legacy()
             }
-            ("--manage-login", [data, value]) if Path::new(data).is_absolute() => {
+            ("--manage-login", [data, value, revision]) if Path::new(data).is_absolute() => {
                 Startup::new(&executable, Path::new(data), sid)?
-                    .set_enabled(value.parse::<bool>().map_err(|_| bad())?)
+                    .apply_verified(value.parse::<bool>().map_err(|_| bad())?, revision)
             }
             ("--apply-system-batch", [pid, id, digest]) => system_batch::serve(
                 pid.parse().map_err(|_| bad())?,
@@ -397,6 +397,11 @@ fn installation_action() -> Option<crate::domain::Result<()>> {
         _ => return None,
     };
     Some((|| {
+        let interactive = match args.next() {
+            None => false,
+            Some(flag) if provision && flag == "--interactive" => true,
+            _ => return Err(invalid("安装参数无效。")),
+        };
         if args.next().is_some() || (provision && !elevated()) {
             return Err(invalid("安装登记检查失败。"));
         }
@@ -413,6 +418,7 @@ fn installation_action() -> Option<crate::domain::Result<()>> {
             check_owner(&state, &sid)?;
             store.prepare_adjacent_data(&sid)?;
             store.protect_user_files(&sid, &state)?;
+            Startup::new(&exe, &root, sid)?.reconcile_installation(interactive)?;
         }
         Ok(())
     })())

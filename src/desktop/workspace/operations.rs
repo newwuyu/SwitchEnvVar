@@ -281,6 +281,12 @@ impl Workspace {
             return;
         };
         let (title, message, button) = match action {
+            #[cfg(feature = "windows-integration")]
+            Confirmation::SwitchStartup(change) => (
+                "切换开机自启",
+                change.question.clone().expect("confirmed startup transfer"),
+                "切换到当前程序",
+            ),
             Confirmation::RemoveProfile(id) => (
                 "删除配置组",
                 format!(
@@ -314,7 +320,10 @@ impl Workspace {
             .dialog(CONFIRM)
             .title(title)
             .children(|ui| {
-                ui.text(message);
+                let height = (ui.window_size().1 - 200.).max(160.);
+                ui.scroll().w_fill().max_h(height).children(|ui| {
+                    ui.text(message).w_fill();
+                });
                 dialog_buttons(ui, CONFIRM, button)
             })
             .unwrap_or(false);
@@ -322,6 +331,8 @@ impl Workspace {
             return;
         }
         match self.confirmation.take().expect("confirmed action") {
+            #[cfg(feature = "windows-integration")]
+            Confirmation::SwitchStartup(change) => self.apply_startup(change),
             Confirmation::RemoveProfile(id) => {
                 match self.session.update_state(|state| state.remove_profile(&id)) {
                     Ok(()) => {

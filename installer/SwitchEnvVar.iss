@@ -91,7 +91,7 @@ end;
 
 procedure CurStepChanged(Step: TSetupStep);
 var
-  ProgramFile: String;
+  ProgramFile, Params: String;
   Code: Integer;
 begin
   if Step = ssPostInstall then begin
@@ -99,7 +99,9 @@ begin
     if (CompareText(RegisteredProgram, ProgramFile) <> 0) or
        (CompareText(GetSHA256OfFile(ProgramFile), '{#PayloadHash}') <> 0) then
       RaiseException('安装登记或程序摘要校验失败。');
-    if not Exec(ProgramFile, '--provision-installation', WizardDirValue,
+    Params := '--provision-installation';
+    if not WizardSilent then Params := Params + ' --interactive';
+    if not Exec(ProgramFile, Params, WizardDirValue,
         SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
       RaiseException('无法准备当前账号的配置目录。请核对账号、数据和应用目录权限。');
   end;
