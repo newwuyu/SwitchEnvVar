@@ -837,6 +837,23 @@ fn safety_recovery_rejects_a_change_to_a_key_omitted_from_preview() {
 }
 
 #[test]
+fn sidebar_warns_only_while_enabled_group_differs_from_applied_entries() {
+    let mut h = Harness::new();
+    activate_java(&mut h);
+    h.app.0.page = Page::Local;
+    h.frame();
+    assert!(!h.displays("已修改未发布"));
+
+    let entry = h.app.0.session.state.profiles[0].entries.pop().unwrap();
+    h.frame();
+    assert!(h.displays("已修改未发布"));
+
+    h.app.0.session.state.profiles[0].entries.push(entry);
+    h.frame();
+    assert!(!h.displays("已修改未发布"));
+}
+
+#[test]
 fn safety_identical_group_update_preserves_the_last_meaningful_undo() {
     let mut h = Harness::new();
     activate_java(&mut h);

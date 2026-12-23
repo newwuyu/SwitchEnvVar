@@ -389,6 +389,11 @@ impl Workspace {
                                                 Some(Action::Group(profile.id.clone(), enabled));
                                         }
                                     });
+                                    if self.session.state.needs_apply(profile) {
+                                        ui.badge("已修改未发布")
+                                            .warning()
+                                            .tooltip("选择该组，点击「应用配置组更新」使修改生效");
+                                    }
                                 });
                             }
                         });
